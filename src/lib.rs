@@ -16,6 +16,9 @@
 //!   to the default **Argon2id**.
 //! * `xz`: Enable support for **Xz/LZMA2** compression, in addition to the
 //!   default **Zstandard**. Requires the `liblzma` library.
+//! * `ecc`: Enable optional **Reed-Solomon** erasure coding, allowing an
+//!   archive to self-heal from localized data corruption, whether or not it
+//!   is also encrypted.
 //!
 //! ## Examples
 //!
@@ -122,10 +125,23 @@ pub enum Error {
     /// Key derivation function in archive is not supported.
     #[error("unsupported key derivation function {0}")]
     UnsupportedKeyAlgo(u8),
+    /// ECC (error correction) algorithm in archive is not supported.
+    #[error("unsupported ECC algorithm {0}")]
+    UnsupportedEccAlgo(u8),
     /// Key derivation parameters in the archive were outside the allowed range,
     /// or produced a key whose length does not match the cipher.
     #[error("invalid key derivation parameters: {0}")]
     InvalidKdfParams(String),
+    /// ECC parameters in the archive were invalid (e.g. a zero shard count).
+    #[error("invalid ECC parameters: {0}")]
+    InvalidEccParams(String),
+    /// Underlying error from the Reed-Solomon erasure coding implementation.
+    #[error("ECC error: {0}")]
+    EccError(String),
+    /// More shards were corrupted or missing than the configured parity shards
+    /// can repair.
+    #[error("archive corruption exceeds ECC repair capacity")]
+    EccUnrecoverable,
     /// A header was missing a required tag row.
     #[error("missing required tag from header: {0}")]
     MissingTag(String),
@@ -661,6 +677,54 @@ impl TryFrom<u8> for KeyDerivation {
 }
 
 ///
+/// Algorithm used for forward error correction, allowing an archive to
+/// self-heal from localized data corruption.
+///
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Ecc {
+    /// No error correction; _default_
+    None,
+    /// Reed-Solomon erasure coding over GF(2^8). Requires the `ecc` crate
+    /// feature.
+    #[cfg(feature = "ecc")]
+    ReedSolomon,
+}
+
+impl fmt::Display for Ecc {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Ecc::None => write!(f, "none"),
+            #[cfg(feature = "ecc")]
+            Ecc::ReedSolomon => write!(f, "Reed-Solomon"),
+        }
+    }
+}
+
+impl From<Ecc> for u8 {
+    fn from(val: Ecc) -> Self {
+        match val {
+            Ecc::None => 0,
+            #[cfg(feature = "ecc")]
+            Ecc::ReedSolomon => 1,
+        }
+    }
+}
+
+impl TryFrom<u8> for Ecc {
+    type Error = self::Error;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Ecc::None),
+            #[cfg(feature = "ecc")]
+            1 => Ok(Ecc::ReedSolomon),
+            v => Err(self::Error::UnsupportedEccAlgo(v)),
+        }
+    }
+}
+
+///
 /// Parameters to be provided to the key derivation function. These are fairly
 /// common to most such functions.
 ///
@@ -994,6 +1058,18 @@ const TAG_TIME_COST: u16 = 0x5443;
 const TAG_MEM_COST: u16 = 0x4d43;
 const TAG_PARA_COST: u16 = 0x5043;
 const TAG_TAG_LENGTH: u16 = 0x544c;
+#[cfg(feature = "ecc")]
+const TAG_ECC_ALGO: u16 = 0x4543;
+#[cfg(feature = "ecc")]
+const TAG_ECC_DATA_SHARDS: u16 = 0x4544;
+#[cfg(feature = "ecc")]
+const TAG_ECC_PARITY_SHARDS: u16 = 0x4550;
+
+// tags for the per-pair ECC block that precedes a manifest/content pair
+#[cfg(feature = "ecc")]
+const TAG_ECC_PROTECTED_LEN: u16 = 0x504c;
+#[cfg(feature = "ecc")]
+const TAG_ECC_SHARD_CHECKSUMS: u16 = 0x5343;
 
 // tags for manifest header rows
 const TAG_NUM_ENTRIES: u16 = 0x4e45;
@@ -1184,6 +1260,42 @@ mod tests {
 
         let value: u8 = Encryption::ChaCha20Poly1305.into();
         assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn test_ecc_try_from() {
+        let result = Ecc::try_from(0);
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap(), Ecc::None);
+
+        #[cfg(feature = "ecc")]
+        {
+            let result = Ecc::try_from(1);
+            assert!(result.is_ok());
+            assert_eq!(result.unwrap(), Ecc::ReedSolomon);
+        }
+        #[cfg(not(feature = "ecc"))]
+        {
+            let result = Ecc::try_from(1);
+            assert!(result.is_err());
+        }
+
+        let result = Ecc::try_from(2);
+        assert!(result.is_err());
+        let err_string = result.err().unwrap().to_string();
+        assert_eq!(err_string, "unsupported ECC algorithm 2");
+    }
+
+    #[test]
+    fn test_ecc_into_u8() {
+        let value: u8 = Ecc::None.into();
+        assert_eq!(value, 0);
+
+        #[cfg(feature = "ecc")]
+        {
+            let value: u8 = Ecc::ReedSolomon.into();
+            assert_eq!(value, 1);
+        }
     }
 
     #[test]
@@ -1749,6 +1861,255 @@ mod tests {
         assert_eq!(actual, "mary had a little lamb\n");
         #[cfg(target_family = "windows")]
         assert_eq!(actual, "mary had a little lamb\r\n");
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_create_list_extract_ecc() -> Result<(), Error> {
+        // git does not track empty directories
+        std::fs::create_dir_all("test/fixtures/version1/tiny_tree/sub/empty-dir")?;
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.enable_ecc(10, 4)?;
+        builder.add_dir_all("test/fixtures/version1/tiny_tree")?;
+        builder.finish()?;
+
+        let reader = super::reader::Entries::new(&archive)?;
+        assert!(reader.is_ecc_enabled());
+        let entries: Vec<String> = reader
+            .filter_map(|e| e.ok())
+            .map(|e| e.name().to_owned())
+            .collect();
+        assert_eq!(entries.len(), 9);
+
+        let mut reader = super::reader::from_file(&archive)?;
+        assert!(reader.is_ecc_enabled());
+        reader.extract_all(outdir.path())?;
+        let actual = std::fs::read_to_string(outdir.path().join("tiny_tree").join("file-a.txt"))?;
+        #[cfg(target_family = "unix")]
+        assert_eq!(actual, "mary had a little lamb\n");
+        #[cfg(target_family = "windows")]
+        assert_eq!(actual, "mary had a little lamb\r\n");
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_create_list_extract_ecc_encrypted() -> Result<(), Error> {
+        // git does not track empty directories
+        std::fs::create_dir_all("test/fixtures/version1/tiny_tree/sub/empty-dir")?;
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        // exercise combining both features, and in this order (ecc first),
+        // to ensure enable_encryption() does not clobber the ecc header rows;
+        // also use a non-"level" shard combination to prove the API accepts
+        // arbitrary values, not just predefined presets
+        builder.enable_ecc(7, 3)?;
+        builder.enable_encryption(
+            super::KeyDerivation::Argon2id,
+            super::Encryption::AES256GCM,
+            "Passw0rd!",
+        )?;
+        builder.add_dir_all("test/fixtures/version1/tiny_tree")?;
+        builder.finish()?;
+
+        let mut reader = super::reader::from_file(&archive)?;
+        assert!(reader.is_encrypted());
+        assert!(reader.is_ecc_enabled());
+        reader.enable_encryption("Passw0rd!")?;
+        reader.extract_all(outdir.path())?;
+        let actual = std::fs::read_to_string(outdir.path().join("tiny_tree").join("file-a.txt"))?;
+        #[cfg(target_family = "unix")]
+        assert_eq!(actual, "mary had a little lamb\n");
+        #[cfg(target_family = "windows")]
+        assert_eq!(actual, "mary had a little lamb\r\n");
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_ecc_recovers_from_corruption() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+
+        // predictable, non-repeating content so a corrupted byte cannot be
+        // silently masked (e.g. by compression, or by a coincidental repeat)
+        let srcdir = tempdir()?;
+        let srcfile = srcdir.path().join("data.bin");
+        let content: Vec<u8> = (0..1800u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&srcfile, &content)?;
+
+        let output = std::fs::File::create(&archive)?;
+        let options = Options::new().compression(Compression::None);
+        let mut builder = super::writer::Writer::with_options(output, options)?;
+        builder.enable_ecc(10, 2)?;
+        builder.add_file(&srcfile, None)?;
+        builder.finish()?;
+
+        // flip the final byte of the archive; the protected pair bytes
+        // (manifest + content) are the last thing written for a pair, so this
+        // lands within the tail data shard
+        let mut bytes = std::fs::read(&archive)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&archive, &bytes)?;
+
+        // extraction should transparently repair the corrupted shard
+        let mut reader = super::reader::from_file(&archive)?;
+        reader.extract_all(outdir.path())?;
+        let recovered = std::fs::read(outdir.path().join("data.bin"))?;
+        assert_eq!(recovered, content);
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_ecc_unrecoverable_reports_error() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+
+        let srcdir = tempdir()?;
+        let srcfile = srcdir.path().join("data.bin");
+        let content: Vec<u8> = (0..1800u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&srcfile, &content)?;
+
+        let output = std::fs::File::create(&archive)?;
+        let options = Options::new().compression(Compression::None);
+        let mut builder = super::writer::Writer::with_options(output, options)?;
+        builder.enable_ecc(10, 2)?;
+        builder.add_file(&srcfile, None)?;
+        builder.finish()?;
+
+        // corrupt the last third of the file, spanning far more shards than
+        // the two parity shards configured for `Low` can repair
+        let mut bytes = std::fs::read(&archive)?;
+        let start = bytes.len() * 2 / 3;
+        for b in &mut bytes[start..] {
+            *b ^= 0xff;
+        }
+        std::fs::write(&archive, &bytes)?;
+
+        let mut reader = super::reader::from_file(&archive)?;
+        let result = reader.extract_all(outdir.path());
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_enable_ecc_accepts_arbitrary_shard_counts() -> Result<(), Error> {
+        // the API imposes no notion of predefined "levels" -- any data/parity
+        // shard combination the underlying Reed-Solomon codec supports (i.e.
+        // non-zero counts that fit within GF(2^8)) is valid
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        assert!(builder.enable_ecc(17, 3).is_ok());
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_enable_ecc_rejects_invalid_shard_counts() -> Result<(), Error> {
+        let outdir = tempdir()?;
+
+        let archive = outdir.path().join("zero_data.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        assert!(matches!(
+            builder.enable_ecc(0, 2),
+            Err(Error::InvalidEccParams(_))
+        ));
+
+        let archive = outdir.path().join("zero_parity.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        assert!(matches!(
+            builder.enable_ecc(10, 0),
+            Err(Error::InvalidEccParams(_))
+        ));
+
+        // total shard count must fit within GF(2^8)
+        let archive = outdir.path().join("too_many.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        assert!(matches!(
+            builder.enable_ecc(255, 10),
+            Err(Error::InvalidEccParams(_))
+        ));
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_ecc_bumps_major_version() -> Result<(), Error> {
+        let outdir = tempdir()?;
+
+        // without ECC, the archive reports major version 1, unchanged
+        let plain = outdir.path().join("plain.exa");
+        let output = std::fs::File::create(&plain)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-a.txt", None)?;
+        builder.finish()?;
+        let bytes = std::fs::read(&plain)?;
+        assert_eq!(bytes[4], 1);
+
+        // with ECC enabled, the archive reports major version 2, so an older
+        // reader rejects it outright instead of misparsing the ECC block
+        let ecc = outdir.path().join("ecc.exa");
+        let output = std::fs::File::create(&ecc)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.enable_ecc(10, 2)?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-a.txt", None)?;
+        builder.finish()?;
+        let bytes = std::fs::read(&ecc)?;
+        assert_eq!(bytes[4], 2);
+
+        // the current reader accepts both major versions
+        assert!(super::reader::from_file(&plain).is_ok());
+        assert!(super::reader::from_file(&ecc).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_rejects_unknown_major_version() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-a.txt", None)?;
+        builder.finish()?;
+
+        // simulate a hypothetical future/unknown major version
+        let mut bytes = std::fs::read(&archive)?;
+        bytes[4] = 99;
+        std::fs::write(&archive, &bytes)?;
+
+        let result = super::reader::from_file(&archive);
+        assert!(matches!(result, Err(Error::UnsupportedVersion)));
+        Ok(())
+    }
+
+    // A build without the `ecc` feature has no code path that understands the
+    // ECC block, so it must reject a version-2 (ECC) archive outright at the
+    // version check rather than attempt to parse it -- the archive header
+    // rows are all valid, but the manifest/content pairs are preceded by an
+    // ECC block this build knows nothing about.
+    #[cfg(not(feature = "ecc"))]
+    #[test]
+    fn test_reader_rejects_ecc_version_without_feature() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        std::fs::write(&archive, [b'E', b'X', b'A', b'F', 2, 1, 0, 0])?;
+
+        let result = super::reader::from_file(&archive);
+        assert!(matches!(result, Err(Error::UnsupportedVersion)));
         Ok(())
     }
 }

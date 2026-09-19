@@ -308,6 +308,19 @@ fn get_header_bytes(rows: &HeaderMap, key: &u16) -> Result<Option<Vec<u8>>, Erro
     }
 }
 
+// Parse a serialized ECC block header (one of its two duplicated copies),
+// returning the protected length and the shard checksums blob.
+#[cfg(feature = "ecc")]
+fn parse_ecc_header(bytes: &[u8]) -> Result<(u32, Vec<u8>), Error> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let rows = read_header(&mut cursor)?;
+    let protected_len = get_header_u32(&rows, &TAG_ECC_PROTECTED_LEN)?
+        .ok_or_else(|| Error::MissingTag("PL".into()))?;
+    let checksums = get_header_bytes(&rows, &TAG_ECC_SHARD_CHECKSUMS)?
+        .ok_or_else(|| Error::MissingTag("SC".into()))?;
+    Ok((protected_len, checksums))
+}
+
 ///
 /// Optional values read from the archive header.
 ///
@@ -326,6 +339,15 @@ struct ArchiveHeader {
     para_cost: Option<u32>,
     /// Output length for key derivation function
     tag_length: Option<u32>,
+    /// ECC (self-healing) algorithm
+    #[cfg(feature = "ecc")]
+    ecc_algo: Ecc,
+    /// Number of data shards used for ECC, if enabled
+    #[cfg(feature = "ecc")]
+    ecc_data_shards: u8,
+    /// Number of parity shards used for ECC, if enabled
+    #[cfg(feature = "ecc")]
+    ecc_parity_shards: u8,
 }
 
 impl TryFrom<HeaderMap> for ArchiveHeader {
@@ -341,6 +363,19 @@ impl TryFrom<HeaderMap> for ArchiveHeader {
         let mem_cost = get_header_u32(&value, &TAG_MEM_COST)?;
         let para_cost = get_header_u32(&value, &TAG_PARA_COST)?;
         let tag_length = get_header_u32(&value, &TAG_TAG_LENGTH)?;
+        #[cfg(feature = "ecc")]
+        let ecc_algo =
+            get_header_u8(&value, &TAG_ECC_ALGO)?.map_or(Ok(Ecc::None), Ecc::try_from)?;
+        #[cfg(feature = "ecc")]
+        let ecc_data_shards = get_header_u8(&value, &TAG_ECC_DATA_SHARDS)?.unwrap_or(0);
+        #[cfg(feature = "ecc")]
+        let ecc_parity_shards = get_header_u8(&value, &TAG_ECC_PARITY_SHARDS)?.unwrap_or(0);
+        #[cfg(feature = "ecc")]
+        if ecc_algo != Ecc::None && ecc_data_shards == 0 {
+            return Err(Error::InvalidEccParams(
+                "data shard count must be non-zero".into(),
+            ));
+        }
         Ok(Self {
             enc_algo,
             key_algo,
@@ -349,6 +384,12 @@ impl TryFrom<HeaderMap> for ArchiveHeader {
             mem_cost,
             para_cost,
             tag_length,
+            #[cfg(feature = "ecc")]
+            ecc_algo,
+            #[cfg(feature = "ecc")]
+            ecc_data_shards,
+            #[cfg(feature = "ecc")]
+            ecc_parity_shards,
         })
     }
 }
@@ -561,6 +602,14 @@ impl Reader {
     }
 
     ///
+    /// Return `true` if the archive was written with ECC (self-healing) data.
+    ///
+    #[cfg(feature = "ecc")]
+    pub fn is_ecc_enabled(&self) -> bool {
+        self.header.ecc_algo != Ecc::None
+    }
+
+    ///
     /// Enable encryption when reading the archive, using the given passphrase.
     ///
     pub fn enable_encryption(&mut self, password: &str) -> Result<(), Error> {
@@ -710,6 +759,38 @@ impl Reader {
         }
     }
 
+    // Decrypt the given cipher text using the parameters from `encrypted`,
+    // then parse the manifest header from the resulting plain text and cache
+    // the remaining bytes (entries and content) in `self.content` for the
+    // subsequent read_next_entry()/read_content() calls. Shared by the plain
+    // and ECC-aware halves of read_next_manifest(), which differ only in how
+    // they obtain the cipher text bytes.
+    fn decrypt_and_cache_manifest(
+        &mut self,
+        encrypted: &Encrypted,
+        cipher: &[u8],
+    ) -> Result<Manifest, Error> {
+        let Some(ref secret) = self.secret_key else {
+            return Err(Error::InternalError(
+                "encrypted archive, call enable_encryption()".into(),
+            ));
+        };
+        let plain = decrypt_data(
+            &self.header.enc_algo,
+            secret,
+            cipher,
+            &encrypted.init_vector,
+        )?;
+        let mut cursor = std::io::Cursor::new(plain);
+        let rows = read_header(&mut cursor)?;
+        let manifest = Manifest::try_from(rows)?;
+        let mut buffer: Vec<u8> = vec![];
+        cursor.read_to_end(&mut buffer)?;
+        self.content = Some(std::io::Cursor::new(buffer));
+        self.block_size = None;
+        Ok(manifest)
+    }
+
     ///
     /// Attempt to read the next manifest header from the archive.
     ///
@@ -728,6 +809,10 @@ impl Reader {
                 "you forgot to call read_content()".into(),
             ));
         }
+        #[cfg(feature = "ecc")]
+        if self.header.ecc_algo != Ecc::None {
+            return self.read_next_manifest_with_ecc();
+        }
         match self.reader.read_next_header() {
             Ok(rows) => {
                 if rows.contains_key(&TAG_ENCRYPTED_SIZE) {
@@ -735,26 +820,8 @@ impl Reader {
                     // decrypted and the plain text content cached for later
                     let encrypted = Encrypted::try_from(rows)?;
                     let cipher = self.reader.read_n_bytes(encrypted.block_size as u64)?;
-                    if let Some(ref secret) = self.secret_key {
-                        let plain = decrypt_data(
-                            &self.header.enc_algo,
-                            secret,
-                            &cipher,
-                            &encrypted.init_vector,
-                        )?;
-                        let mut cursor = std::io::Cursor::new(&plain);
-                        let rows = read_header(&mut cursor)?;
-                        let manifest = Manifest::try_from(rows)?;
-                        let mut buffer: Vec<u8> = vec![];
-                        cursor.read_to_end(&mut buffer)?;
-                        self.content = Some(std::io::Cursor::new(buffer));
-                        self.block_size = None;
-                        Ok(Some(manifest))
-                    } else {
-                        Err(Error::InternalError(
-                            "encrypted archive, call enable_encryption()".into(),
-                        ))
-                    }
+                    let manifest = self.decrypt_and_cache_manifest(&encrypted, &cipher)?;
+                    Ok(Some(manifest))
                 } else {
                     let manifest = Manifest::try_from(rows)?;
                     // discard any previously cached content and set the next
@@ -776,6 +843,132 @@ impl Reader {
                 _ => Err(err),
             },
         }
+    }
+
+    //
+    // ECC-aware equivalent of the second half of read_next_manifest(): reads
+    // and verifies (repairing if necessary) the ECC-protected pair bytes into
+    // memory first, then parses the manifest (and, if present, the encryption
+    // header) out of that recovered buffer instead of the raw file stream.
+    //
+    #[cfg(feature = "ecc")]
+    fn read_next_manifest_with_ecc(&mut self) -> Result<Option<Manifest>, Error> {
+        let payload = match self.read_ecc_block()? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let mut cursor = std::io::Cursor::new(payload);
+        let rows = read_header(&mut cursor)?;
+        if rows.contains_key(&TAG_ENCRYPTED_SIZE) {
+            let encrypted = Encrypted::try_from(rows)?;
+            let mut cipher = vec![0u8; encrypted.block_size as usize];
+            cursor.read_exact(&mut cipher)?;
+            let manifest = self.decrypt_and_cache_manifest(&encrypted, &cipher)?;
+            Ok(Some(manifest))
+        } else {
+            let manifest = Manifest::try_from(rows)?;
+            let mut buffer: Vec<u8> = vec![];
+            cursor.read_to_end(&mut buffer)?;
+            self.content = Some(std::io::Cursor::new(buffer));
+            self.block_size = None;
+            Ok(Some(manifest))
+        }
+    }
+
+    //
+    // Read one ECC block from the archive: the (duplicated) small header
+    // giving the protected length and per-shard checksums, the parity shard
+    // bytes, and finally the protected pair bytes themselves. Verifies each
+    // shard's checksum and, if any are wrong, reconstructs them via
+    // Reed-Solomon before returning the (possibly repaired) pair bytes.
+    //
+    // Returns `None` if the end of the archive has been cleanly reached.
+    //
+    #[cfg(feature = "ecc")]
+    fn read_ecc_block(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        // a clean end-of-archive is only expected right here, at the start of
+        // an ECC block, so only this first read maps EOF to None
+        let len_bytes = match self.reader.read_n_bytes(2) {
+            Ok(b) => b,
+            Err(Error::UnexpectedEof) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let header_a = self.read_length_prefixed(&len_bytes)?;
+        let len_bytes = self.reader.read_n_bytes(2)?;
+        let header_b = self.read_length_prefixed(&len_bytes)?;
+        let (protected_len, checksums) =
+            parse_ecc_header(&header_a).or_else(|_| parse_ecc_header(&header_b))?;
+
+        let data_shards = self.header.ecc_data_shards as usize;
+        let parity_shards = self.header.ecc_parity_shards as usize;
+        let protected_len = protected_len as usize;
+        let shard_size = protected_len.div_ceil(data_shards).max(1);
+        if checksums.len() != (data_shards + parity_shards) * 4 {
+            return Err(Error::InvalidEccParams(
+                "shard checksum count does not match shard counts".into(),
+            ));
+        }
+
+        let parity_bytes = self
+            .reader
+            .read_n_bytes((parity_shards * shard_size) as u64)?;
+        let payload_bytes = self.reader.read_n_bytes(protected_len as u64)?;
+
+        let mut shards: Vec<Option<Vec<u8>>> = Vec::with_capacity(data_shards + parity_shards);
+        for i in 0..data_shards {
+            let start = i * shard_size;
+            let mut shard = vec![0u8; shard_size];
+            if start < payload_bytes.len() {
+                let end = (start + shard_size).min(payload_bytes.len());
+                shard[..end - start].copy_from_slice(&payload_bytes[start..end]);
+            }
+            shards.push(Some(shard));
+        }
+        for i in 0..parity_shards {
+            let start = i * shard_size;
+            shards.push(Some(parity_bytes[start..start + shard_size].to_vec()));
+        }
+
+        let mut erasures = 0usize;
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let offset = i * 4;
+            let expected = u32::from_be_bytes(
+                checksums[offset..offset + 4]
+                    .try_into()
+                    .expect("checksum slice is 4 bytes"),
+            );
+            let actual = crc32fast::hash(shard.as_ref().expect("shard just populated"));
+            if actual != expected {
+                *shard = None;
+                erasures += 1;
+            }
+        }
+
+        if erasures > 0 {
+            if erasures > parity_shards {
+                return Err(Error::EccUnrecoverable);
+            }
+            use reed_solomon_erasure::galois_8::ReedSolomon;
+            let rs: ReedSolomon = ReedSolomon::new(data_shards, parity_shards)
+                .map_err(|e| Error::EccError(e.to_string()))?;
+            rs.reconstruct(&mut shards)
+                .map_err(|e| Error::EccError(e.to_string()))?;
+        }
+
+        let mut recovered = Vec::with_capacity(protected_len);
+        for shard in shards.into_iter().take(data_shards) {
+            recovered.extend_from_slice(&shard.expect("shard reconstructed or verified"));
+        }
+        recovered.truncate(protected_len);
+        Ok(Some(recovered))
+    }
+
+    // Read a u16 big-endian length prefix (already read into `len_bytes`)
+    // followed by that many bytes.
+    #[cfg(feature = "ecc")]
+    fn read_length_prefixed(&mut self, len_bytes: &[u8]) -> Result<Vec<u8>, Error> {
+        let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as u64;
+        self.reader.read_n_bytes(len)
     }
 
     ///
@@ -865,6 +1058,14 @@ impl Entries {
         self.reader.enable_encryption(password)
     }
 
+    ///
+    /// Return `true` if the archive was written with ECC (self-healing) data.
+    ///
+    #[cfg(feature = "ecc")]
+    pub fn is_ecc_enabled(&self) -> bool {
+        self.reader.is_ecc_enabled()
+    }
+
     // Retrieve the next entry from the manifest, reading the next manifest if
     // needed, and skipping content once the end of the manifest is reached.
     // Once the end of the input is reached, returns `Ok(None)` indefinitely.
@@ -946,11 +1147,23 @@ pub fn from_file<P: AsRef<Path>>(infile: P) -> Result<Reader, Error> {
     let mut input = File::open(infile)?;
     let mut archive_start = [0; 6];
     input.read_exact(&mut archive_start)?;
-    if archive_start[0..4] != [b'E', b'X', b'A', b'F'] {
+    if archive_start[0..4] != *b"EXAF" {
         return Err(Error::MissingMagic);
     }
-    // for now, only know how to build version 1 readers
-    if archive_start[4] != 1 {
+    // major version 1 is the base format; version 2 additionally allows an
+    // ECC block ahead of each manifest/content pair (see FORMAT.md). Both are
+    // read the same way from here since the presence of an ECC block is
+    // determined per-archive by the `EC` archive header row, not by the
+    // major version number itself -- the version bump exists solely so that
+    // an older reader, which has no notion of the ECC block, rejects such an
+    // archive outright here rather than misparsing it. A build without the
+    // `ecc` feature has no code path that understands the ECC block either,
+    // so it must reject version 2 for the same reason.
+    #[cfg(feature = "ecc")]
+    let max_major: u8 = 2;
+    #[cfg(not(feature = "ecc"))]
+    let max_major: u8 = 1;
+    if archive_start[4] < 1 || archive_start[4] > max_major {
         return Err(Error::UnsupportedVersion);
     }
     Reader::new(Box::new(ReaderV1::new(input)))

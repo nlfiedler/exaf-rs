@@ -136,8 +136,22 @@ pub struct Writer<W: Write + Seek> {
     manifest: Option<Vec<u8>>,
     // chosen encryption algorithm, possibly none
     encryption: Encryption,
+    // chosen key derivation function, possibly none (kept so the archive
+    // header can be rewritten if enable_ecc() is called afterward)
+    key_derivation: KeyDerivation,
+    // salt used to derive the secret key, if encryption is enabled
+    salt: Vec<u8>,
     // secret key for encrypting files, if encryption is enabled
     secret_key: Option<Vec<u8>>,
+    // chosen ECC (self-healing) algorithm, possibly none
+    #[cfg(feature = "ecc")]
+    ecc: Ecc,
+    // number of data shards used for ECC, if enabled
+    #[cfg(feature = "ecc")]
+    data_shards: u8,
+    // number of parity shards used for ECC, if enabled
+    #[cfg(feature = "ecc")]
+    parity_shards: u8,
     // number of bytes committed to the output so far
     bytes_written: u64,
 }
@@ -154,7 +168,7 @@ impl<W: Write + Seek> Writer<W> {
     /// Construct a new `Writer` with the specified options.
     ///
     pub fn with_options(mut output: W, options: Options) -> Result<Self, Error> {
-        write_archive_header(&mut output, None)?;
+        write_archive_header(&mut output, 1, None)?;
         Ok(Self {
             output,
             options,
@@ -167,7 +181,15 @@ impl<W: Write + Seek> Writer<W> {
             buffer: None,
             manifest: None,
             encryption: Encryption::None,
+            key_derivation: KeyDerivation::None,
+            salt: vec![],
             secret_key: None,
+            #[cfg(feature = "ecc")]
+            ecc: Ecc::None,
+            #[cfg(feature = "ecc")]
+            data_shards: 0,
+            #[cfg(feature = "ecc")]
+            parity_shards: 0,
             bytes_written: 0,
         })
     }
@@ -185,17 +207,87 @@ impl<W: Write + Seek> Writer<W> {
             return Err(Error::InternalError("pack must be empty".into()));
         }
         self.encryption = ea;
+        self.key_derivation = kd;
         let salt = generate_salt(&kd)?;
         let params = KeyDerivationParams::for_algorithm(&kd);
         self.secret_key = Some(derive_key(&kd, password, &salt, &params)?);
-        // reset the output position and write out a new archive header that
-        // includes the encryption information provided
+        self.salt = salt;
+        self.rewrite_archive_header()
+    }
+
+    ///
+    /// Enable Reed-Solomon erasure coding (self-healing) for this archive,
+    /// splitting each manifest/content pair into `data_shards` data shards
+    /// and `parity_shards` parity shards. Requires the `ecc` crate feature.
+    ///
+    /// More parity shards tolerate more corruption per pair at the cost of a
+    /// larger archive: a pair can be fully repaired as long as no more than
+    /// `parity_shards` of its shards are damaged. `data_shards` and
+    /// `parity_shards` must each be non-zero, and their sum must not exceed
+    /// 255 (the limit of the underlying `GF(2^8)` field).
+    ///
+    /// Protection is computed over the final bytes of each manifest/content
+    /// pair as they are written to the archive, which includes any encryption
+    /// applied via `enable_encryption()` -- so self-healing works whether or
+    /// not the archive is encrypted. This can be called before or after
+    /// `enable_encryption()`, but both must be called before any content is
+    /// added to the archive.
+    ///
+    #[cfg(feature = "ecc")]
+    pub fn enable_ecc(&mut self, data_shards: u8, parity_shards: u8) -> Result<(), Error> {
+        if self.prev_dir_id > 0 || self.prev_file_id > 0 {
+            return Err(Error::InternalError("pack must be empty".into()));
+        }
+        // validate eagerly so a bad shard configuration is reported here
+        // rather than at the first flushed content bundle
+        reed_solomon_erasure::galois_8::ReedSolomon::new(
+            data_shards as usize,
+            parity_shards as usize,
+        )
+        .map_err(|e| Error::InvalidEccParams(e.to_string()))?;
+        self.ecc = Ecc::ReedSolomon;
+        self.data_shards = data_shards;
+        self.parity_shards = parity_shards;
+        self.rewrite_archive_header()
+    }
+
+    //
+    // Rebuild and rewrite the archive header from the currently configured
+    // encryption and ECC settings. Safe to call multiple times, and in either
+    // order relative to enable_encryption()/enable_ecc(), since it always
+    // writes the full set of rows from scratch.
+    //
+    fn rewrite_archive_header(&mut self) -> Result<(), Error> {
         self.output.seek(SeekFrom::Start(0))?;
         let mut header = HeaderBuilder::new();
-        header.add_u8(TAG_ENC_ALGO, ea.into())?;
-        header.add_u8(TAG_KEY_DERIV, kd.into())?;
-        header.add_bytes(TAG_SALT, &salt)?;
-        write_archive_header(&mut self.output, Some(header))?;
+        let mut any_rows = false;
+        if self.encryption != Encryption::None {
+            header.add_u8(TAG_ENC_ALGO, self.encryption.into())?;
+            header.add_u8(TAG_KEY_DERIV, self.key_derivation.into())?;
+            header.add_bytes(TAG_SALT, &self.salt)?;
+            any_rows = true;
+        }
+        #[cfg(feature = "ecc")]
+        if self.ecc != Ecc::None {
+            header.add_u8(TAG_ECC_ALGO, self.ecc.into())?;
+            header.add_u8(TAG_ECC_DATA_SHARDS, self.data_shards)?;
+            header.add_u8(TAG_ECC_PARITY_SHARDS, self.parity_shards)?;
+            any_rows = true;
+        }
+        // ECC inserts a new block ahead of each manifest/content pair, which
+        // an older reader has no way to skip over; bump the major version so
+        // such a reader rejects the archive outright at this check rather
+        // than misinterpreting the ECC block as a manifest header. Archives
+        // that do not use ECC are unaffected and keep reporting version 1.
+        #[cfg(feature = "ecc")]
+        let major: u8 = if self.ecc != Ecc::None { 2 } else { 1 };
+        #[cfg(not(feature = "ecc"))]
+        let major: u8 = 1;
+        write_archive_header(
+            &mut self.output,
+            major,
+            if any_rows { Some(header) } else { None },
+        )?;
         Ok(())
     }
 
@@ -537,18 +629,37 @@ impl<W: Write + Seek> Writer<W> {
         // write the compressed buffer to the output
         output.write_all(&content)?;
 
-        // if encryption is enabled, write an additional header and then the
-        // encrypted block of manifest + content; the result of this will likely
-        // be a larger (new) buffer, which will take the place of the working
-        // buffer named `output`
+        // if encryption is enabled, replace the working buffer with the
+        // encryption header (IV + cipher text size) followed by the encrypted
+        // block of manifest + content; keeping the header as part of the
+        // buffer, rather than writing it straight to the output, means it is
+        // included in the ECC protection below when that is also enabled
         if let Some(ref secret) = self.secret_key {
             let (cipher, nonce) = encrypt_data(&self.encryption, secret, output.as_slice())?;
             let mut header = HeaderBuilder::new();
             header.add_bytes(TAG_INIT_VECTOR, &nonce)?;
             header.add_u32(TAG_ENCRYPTED_SIZE, cipher.len() as u32)?;
-            header.write_header(&mut self.output)?;
-            output = cipher;
+            let mut enc_output = Vec::with_capacity(cipher.len() + 32);
+            header.write_header(&mut enc_output)?;
+            enc_output.extend_from_slice(&cipher);
+            output = enc_output;
         }
+
+        // if ECC is enabled, write the parity data (and its small, duplicated
+        // header) ahead of the pair bytes; this protects whatever was just
+        // produced above, whether that is plain manifest+content or, when
+        // encryption is enabled, the encryption header plus ciphertext
+        #[cfg(feature = "ecc")]
+        if self.ecc != Ecc::None {
+            let ecc_bytes = write_ecc_block(
+                &mut self.output,
+                self.data_shards,
+                self.parity_shards,
+                &output,
+            )?;
+            self.bytes_written += ecc_bytes;
+        }
+
         let mut cursor = std::io::Cursor::new(&output);
         io::copy(&mut cursor, &mut self.output)?;
 
@@ -559,8 +670,12 @@ impl<W: Write + Seek> Writer<W> {
     }
 }
 
-fn write_archive_header<W: Write>(mut output: W, rows: Option<HeaderBuilder>) -> Result<(), Error> {
-    let version = [b'E', b'X', b'A', b'F', 1, 1];
+fn write_archive_header<W: Write>(
+    mut output: W,
+    major: u8,
+    rows: Option<HeaderBuilder>,
+) -> Result<(), Error> {
+    let version = [b'E', b'X', b'A', b'F', major, 1];
     output.write_all(&version)?;
     if let Some(header) = rows {
         header.write_header(output)?;
@@ -569,6 +684,77 @@ fn write_archive_header<W: Write>(mut output: W, rows: Option<HeaderBuilder>) ->
         output.write_all(&[0, 0])?;
     }
     Ok(())
+}
+
+//
+// Compute Reed-Solomon parity for `payload` and write the ECC block that
+// precedes it in the archive: a small header (protected length and per-shard
+// checksums), written twice back-to-back for resilience against localized
+// corruption of that header, followed by the raw parity shard bytes. The
+// caller is still responsible for writing `payload` itself immediately after.
+//
+// Returns the number of bytes written.
+//
+#[cfg(feature = "ecc")]
+fn write_ecc_block<W: Write>(
+    output: &mut W,
+    data_shards: u8,
+    parity_shards: u8,
+    payload: &[u8],
+) -> Result<u64, Error> {
+    use reed_solomon_erasure::galois_8::ReedSolomon;
+
+    let data_shards = data_shards as usize;
+    let parity_shards = parity_shards as usize;
+    let protected_len = payload.len();
+    // ceil(protected_len / data_shards), never zero even for an empty payload
+    let shard_size = protected_len.div_ceil(data_shards).max(1);
+
+    let mut shards: Vec<Vec<u8>> = Vec::with_capacity(data_shards + parity_shards);
+    for i in 0..data_shards {
+        let start = i * shard_size;
+        let mut shard = vec![0u8; shard_size];
+        if start < protected_len {
+            let end = (start + shard_size).min(protected_len);
+            shard[..end - start].copy_from_slice(&payload[start..end]);
+        }
+        shards.push(shard);
+    }
+    for _ in 0..parity_shards {
+        shards.push(vec![0u8; shard_size]);
+    }
+
+    let rs: ReedSolomon =
+        ReedSolomon::new(data_shards, parity_shards).map_err(|e| Error::EccError(e.to_string()))?;
+    rs.encode(&mut shards)
+        .map_err(|e| Error::EccError(e.to_string()))?;
+
+    // one CRC32 (4 bytes, big-endian) per shard, in shard order
+    let mut checksums = Vec::with_capacity(shards.len() * 4);
+    for shard in &shards {
+        checksums.extend_from_slice(&crc32fast::hash(shard).to_be_bytes());
+    }
+
+    let mut header = HeaderBuilder::new();
+    header.add_u32(TAG_ECC_PROTECTED_LEN, protected_len as u32)?;
+    header.add_bytes(TAG_ECC_SHARD_CHECKSUMS, &checksums)?;
+    let mut header_bytes = Vec::new();
+    header.write_header(&mut header_bytes)?;
+
+    let mut written: u64 = 0;
+    // write the header twice, each copy prefixed with its own length so a
+    // reader can locate the second copy even if the first fails to parse
+    for _ in 0..2 {
+        let len = header_bytes.len() as u16;
+        output.write_all(&len.to_be_bytes())?;
+        output.write_all(&header_bytes)?;
+        written += 2 + header_bytes.len() as u64;
+    }
+    for shard in shards.iter().skip(data_shards) {
+        output.write_all(shard)?;
+        written += shard.len() as u64;
+    }
+    Ok(written)
 }
 
 ///

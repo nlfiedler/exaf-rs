@@ -5,6 +5,40 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 This file follows the convention described at
 [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [3.2.0] - 2026-09-18
+### Added
+- Optional **Reed-Solomon erasure coding** ("self-healing"), allowing an
+  archive to repair itself if some of its bytes are later corrupted (e.g. bit
+  rot on long-term storage media). Gated behind the new `ecc` crate feature
+  (off by default), which pulls in the `reed-solomon-erasure` and `crc32fast`
+  crates. Enabled via the new `Writer::enable_ecc(data_shards, parity_shards)`
+  method or the `create` CLI subcommand's new `--ecc-data-shards`/
+  `--ecc-parity-shards` options (both required together); there are no
+  predefined "levels" -- any non-zero shard counts are accepted, so long as
+  their sum fits within the underlying `GF(2^8)` field (at most 256).
+- Protection is applied per manifest/content pair, over whatever bytes are
+  actually written to the archive -- so it works the same whether or not the
+  pair is also encrypted, repairing corrupted ciphertext without needing a
+  passphrase. Self-healing is transparent to callers: `Reader`/`Entries`
+  verify and, if necessary, reconstruct corrupted shards automatically before
+  parsing a manifest.
+- New `Reader::is_ecc_enabled()` and `Entries::is_ecc_enabled()` to check
+  whether an archive was written with ECC.
+- New public `Ecc` enum and `Error` variants (`UnsupportedEccAlgo`,
+  `InvalidEccParams`, `EccError`, `EccUnrecoverable`).
+- New archive header rows `EC` (ECC algorithm), `ED` (data shard count), and
+  `EP` (parity shard count), plus a new per-pair ECC block (rows `PL`, `SC`)
+  preceding each manifest/content pair when enabled. See `FORMAT.md`, now at
+  format version **2.0**, for details.
+### Changed
+- An archive written with ECC enabled now reports archive format major
+  version `2` instead of `1`. This is intentional: unlike earlier additions,
+  the ECC block changes the archive's byte layout rather than adding a row to
+  an existing header, so an older reader (or one built without the `ecc`
+  feature) could otherwise misparse it instead of failing cleanly. Such a
+  reader now rejects the archive outright with `Error::UnsupportedVersion`.
+  Archives that do not use ECC are written exactly as before, as version `1`.
+
 ## [3.1.0] - 2026-06-21
 ### Added
 - Optional **XZ** (LZMA2) content compression as an alternative to Zstandard,

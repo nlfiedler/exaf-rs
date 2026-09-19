@@ -16,6 +16,7 @@ fn create_archive<P: AsRef<Path>>(
     inputs: Vec<&PathBuf>,
     passwd: Option<&str>,
     cipher: exaf_rs::Encryption,
+    ecc_shards: Option<(u8, u8)>,
 ) -> Result<u64, Error> {
     let path_ref = archive.as_ref();
     let path = match path_ref.extension() {
@@ -24,6 +25,17 @@ fn create_archive<P: AsRef<Path>>(
     };
     let output = File::create(path)?;
     let mut builder = Writer::new(output)?;
+    if let Some((data_shards, parity_shards)) = ecc_shards {
+        #[cfg(feature = "ecc")]
+        builder.enable_ecc(data_shards, parity_shards)?;
+        #[cfg(not(feature = "ecc"))]
+        {
+            let _ = (data_shards, parity_shards);
+            return Err(Error::Usage(
+                "This build does not support --ecc-data-shards/--ecc-parity-shards (rebuild with the `ecc` feature).".into(),
+            ));
+        }
+    }
     if let Some(password) = passwd {
         builder.enable_encryption(exaf_rs::KeyDerivation::Argon2id, cipher, password)?;
     }
@@ -104,6 +116,14 @@ fn cli() -> Command {
                     arg!(--cipher <CIPHER> "Encryption cipher to use with --password.")
                         .value_parser(["aes256-gcm", "chacha20-poly1305"])
                         .default_value("aes256-gcm"),
+                )
+                .arg(
+                    arg!(--"ecc-data-shards" <N> "Number of ECC data shards; enables self-healing, must be given with --ecc-parity-shards.")
+                        .value_parser(clap::value_parser!(u8)),
+                )
+                .arg(
+                    arg!(--"ecc-parity-shards" <N> "Number of ECC parity shards; a pair survives up to this many damaged shards.")
+                        .value_parser(clap::value_parser!(u8)),
                 ),
         )
         .subcommand(
@@ -151,7 +171,18 @@ fn main() -> Result<(), Error> {
                 Some("chacha20-poly1305") => exaf_rs::Encryption::ChaCha20Poly1305,
                 _ => exaf_rs::Encryption::AES256GCM,
             };
-            let file_count = create_archive(archive, inputs, passwd, cipher)?;
+            let ecc_data_shards = sub_matches.get_one::<u8>("ecc-data-shards").copied();
+            let ecc_parity_shards = sub_matches.get_one::<u8>("ecc-parity-shards").copied();
+            let ecc_shards = match (ecc_data_shards, ecc_parity_shards) {
+                (Some(d), Some(p)) => Some((d, p)),
+                (None, None) => None,
+                _ => {
+                    return Err(Error::Usage(
+                        "--ecc-data-shards and --ecc-parity-shards must be given together.".into(),
+                    ));
+                }
+            };
+            let file_count = create_archive(archive, inputs, passwd, cipher, ecc_shards)?;
             println!("Added {} files to {}", file_count, archive);
         }
         Some(("list", sub_matches)) => {

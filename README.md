@@ -18,6 +18,7 @@ When using this crate in your own Rust application, the following optional featu
 
 * `scrypt`: Enable the scrypt key derivation function as an alternative to the default Argon2id.
 * `xz`: Enable support for Xz/LZMA2 compression, in addition to the default Zstandard. Requires the `liblzma` library.
+* `ecc`: Enable optional Reed-Solomon erasure coding, allowing an archive to self-heal from localized data corruption.
 
 ## Build and Test
 
@@ -68,6 +69,16 @@ Extracted 3138 files from archive.exa
 With the `--password <PASSWD>` option to the commands listed above, the archive can be encrypted using a passphrase. A secret key will be derived using the [Argon2id](https://en.wikipedia.org/wiki/Argon2) algorithm and a random salt (which is then stored in the archive header), and each run of content in the archive will be encrypted with that secret key and a unique nonce (stored in the header of each manifest) using the AES256-GCM [Authenticated Encryption with Associated Data](https://en.wikipedia.org/wiki/Authenticated_encryption) cipher. The encryption includes both the entry metadata as well as the compressed file content.
 
 If using the crate in your own application, additional algorithms are available.
+
+### Self-Healing (ECC)
+
+With the `--ecc-data-shards <N>` and `--ecc-parity-shards <M>` options to the `create` command (requires building with the `ecc` feature), the archive is protected with [Reed-Solomon erasure coding](https://en.wikipedia.org/wiki/Reed%E2%80%93Solomon_error_correction), allowing it to repair itself if some of its bytes are later corrupted, for example by bit rot on long-term storage media. Both options must be given together. Every manifest/content pair in the archive is split into `N` data shards and `M` parity shards, and can be fully repaired as long as no more than `M` of its shards are damaged -- so a larger `M` relative to `N` trades a larger archive for more tolerance of corruption. For example, `10`/`2` adds roughly 20% overhead, while `10`/`6` adds roughly 60%; there is no predefined set of levels, any non-zero `N` and `M` (with `N + M` at most 256) are valid.
+
+This works whether or not the archive is also encrypted -- self-healing is applied to the final bytes written for each block, ciphertext included, so no password is needed to verify or repair an archive.
+
+```shell
+$ cargo run --features ecc -- create --ecc-data-shards 10 --ecc-parity-shards 2 archive.exa ~/Downloads/httpd-2.4.59
+```
 
 ## Code Coverage
 

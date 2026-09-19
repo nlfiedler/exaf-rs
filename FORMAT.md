@@ -7,9 +7,10 @@ The basic file structure starts with a header that describes the file, followed 
 | Section | Description |
 | ------- | ----------- |
 | Archive header | Magic number, version, optional attributes |
+| ECC block | Optional Reed-Solomon parity data protecting the following manifest/content pair |
 | Manifest | Information on directories, files, and symbolic links in the following block of content |
 | Content | A large compressed blob of file data |
-| ... | Manifest and Content may repeat as many times as needed |
+| ... | ECC block, Manifest, and Content may repeat as many times as needed |
 
 The details of each portion of the archive are described in the sections below.
 
@@ -98,13 +99,13 @@ Every Exaf archive starts with a magic number, version, and number of optional h
 |      1 |  `X`  |
 |      2 |  `A`  |
 |      3 |  `F`  |
-|      4 | `0x01` |
+|      4 | `0x01` or `0x02` |
 |      5 | `0x01` |
 |      6 | vary  |
 |      7 | vary  |
 
 * The first four bytes are the UTF-8 encoded characters `EXAF` which act as the _magic number_ value.
-* Offsets 4 and 5 represent the **major** and **minor** version of the file format, currently **1.1**.
+* Offsets 4 and 5 represent the **major** and **minor** version of the file format. The minor version is currently always `1`. The major version is `1` for an ordinary archive, or `2` if the archive was written with [ECC](#self-healing-ecc) enabled -- a reader that does not understand ECC blocks can then reject such an archive outright at this check, rather than misinterpreting the ECC block as a manifest header. An archive that does not use ECC is unaffected and reports major version `1` as always.
 * Offsets 6 and 7 indicate the number of rows of tag/size/value tuples that follow.
     - If the archive header is empty, the bytes at offsets 6 and 7 will be `0`.
 
@@ -121,12 +122,15 @@ If the bytes at offsets 6 and 7 in the archive header are non-zero, then the row
 | `MC` | optional number of 1kb memory blocks for KDF (_memory cost_) | 4 | `u32` |
 | `PC` | optional degree of parallelism for KDF (_parallelism cost_) | 4 | `u32` |
 | `TL` | optional number of bytes of output for KDF (_tag length_) | 4 | `u32` |
+| `EC` | ECC (error correction) algorithm (e.g. Reed-Solomon) | 1 | `u8` |
+| `ED` | number of data shards used for ECC | 1 | `u8` |
+| `EP` | number of parity shards used for ECC | 1 | `u8` |
 
-The encryption related rows are described in detail in the [Encryption](#encryption) section.
+The encryption related rows are described in detail in the [Encryption](#encryption) section. The ECC related rows are described in detail in the [Self-Healing (ECC)](#self-healing-ecc) section.
 
 ## Manifest and Content
 
-The manifest and content start immediately after the archive header. The manifest describes the directories, files, and symbolic links that are contained in whole or in part in the content block that follows. The main objective of having a content block is to combine as much file content as it takes to fill a large buffer and then compress it. Compression is typically more effective with larger blocks of data. As such, the implementation contained in this repository combines files until it fills an in-memory buffer that is **16 megabytes** in size. Larger sizes can also work, but the results are often less than 1 percent smaller.
+The manifest and content start immediately after the archive header, or after the ECC block described in [Self-Healing (ECC)](#self-healing-ecc) when that feature is enabled. The manifest describes the directories, files, and symbolic links that are contained in whole or in part in the content block that follows. The main objective of having a content block is to combine as much file content as it takes to fill a large buffer and then compress it. Compression is typically more effective with larger blocks of data. As such, the implementation contained in this repository combines files until it fills an in-memory buffer that is **16 megabytes** in size. Larger sizes can also work, but the results are often less than 1 percent smaller.
 
 Files that cannot fit within the remainder of a content block will be split into the next manifest/content pair. This is also true for very large files that exceed the size of the content block. The manifest entries will indicate what portion of a file is contained in the paired content block.
 
@@ -351,13 +355,58 @@ The `IV` data will typically be 12 to 16 bytes in length.
 
 As alluded to above, the `ES` value will typically be smaller than 16mb due to compression.
 
+## Self-Healing (ECC)
+
+Exaf optionally supports [Reed-Solomon erasure coding](https://en.wikipedia.org/wiki/Reed%E2%80%93Solomon_error_correction) so that an archive can repair itself when some of its bytes are corrupted, for instance by bit rot on long-term storage media. This is applied on a per manifest/content pair basis, in the same way as encryption: the initial archive header indicates whether ECC is enabled and, if so, at what strength, while each individual manifest/content pair is preceded by the parity data that protects it. It is allowable to have more than one manifest/content pair with some of them protected by ECC and some not, though in practice a single archive will consistently enable or disable this feature for all pairs.
+
+As a reminder, the archive header rows related to ECC are as follows:
+
+| Tag  | Description                              | Max Size | Type   |
+| ---- | ----------------------------------------- | -------- | ------ |
+| `EC` | ECC (error correction) algorithm          |        1 | `u8`   |
+| `ED` | number of data shards used for ECC        |        1 | `u8`   |
+| `EP` | number of parity shards used for ECC      |        1 | `u8`   |
+
+The value for `EC` at this time is `0` for _none_ and `1` for **Reed-Solomon** erasure coding over `GF(2^8)`. When creating an archive without ECC, rather than have an `EC` row whose value is `0` it is better to simply elide the row entirely, as with the compression and encryption algorithm rows.
+
+Reed-Solomon requires knowing not just that a shard is corrupt but also its checksum ahead of time in order to reconstruct it, since the algorithm itself only handles _erasures_ (known-bad or missing shards), not _error detection_. The `ED` and `EP` rows give the total number of shards (`ED + EP`) that every manifest/content pair is split into, and the per-pair block described below carries a checksum for each shard so a reader can identify which ones, if any, are corrupt.
+
+Because parity is computed over the final bytes of a manifest/content pair as they are written to the archive, it applies equally whether or not that pair is also encrypted: when encryption is enabled, the protected span is the encryption header (`IV`/`ES`) followed by the cipher text, exactly as it appears on disk, and self-healing is thus performed on ciphertext before any attempt at decryption. Reconstructing corrupted ciphertext this way relies only on the shard checksums, never on the plaintext or a passphrase.
+
+The format does not define any predefined "levels" -- `ED` and `EP` may be any values a caller chooses (each non-zero, and `ED + EP` at most 256, the size of the `GF(2^8)` field), and the choice is entirely up to whatever created the archive. A larger `EP` relative to `ED` tolerates more damaged shards per pair at the cost of a larger archive; for example, `ED = 10, EP = 2` adds roughly 20% overhead and survives 2 damaged shards per pair, while `ED = 10, EP = 6` adds roughly 60% overhead and survives 6. The overhead is `EP / ED` applied per manifest/content pair, so it is roughly proportional to the size of the archive's content, not a fixed cost -- enabling ECC on a large backup archive can meaningfully increase its size on disk, which is the fundamental tradeoff between self-healing capacity and storage cost.
+
+### Block
+
+Each manifest/content pair that is protected by ECC is preceded by an ECC block, laid out as follows.
+
+| Section                | Description |
+| ----------------------- | ----------- |
+| Header (copy A)         | Length-prefixed header giving the protected length and shard checksums |
+| Header (copy B)         | An identical duplicate of copy A |
+| Parity shards           | The raw bytes of each parity shard, in order |
+| Protected pair bytes    | The manifest/content pair (or, if encrypted, the `IV`/`ES` header and cipher text) that this block protects |
+
+Each header copy is prefixed with its own 2-byte big-endian length so that a reader can always locate the second copy, and the pair bytes that follow it, even if the first copy fails to parse. The header itself uses the same tag/size/value row format as the rest of the archive:
+
+| Tag  | Description                                   | Max Size | Type   |
+| ---- | ---------------------------------------------- | -------- | ------ |
+| `PL` | protected length: size in bytes of the pair    |        4 | `u32`  |
+| `SC` | shard checksums: one CRC-32 per shard, in order |    vary | `[u8]` |
+
+The header is written twice, back-to-back, purely as cheap insurance against localized corruption landing on this small but critical piece of control data; the bulk of an archive's data, and hence the overwhelming majority of realistic corruption, is in the (much larger) parity and pair sections that follow, which the Reed-Solomon coding itself is designed to repair.
+
+Given `PL` and the `ED` data shard count from the archive header, the size of each shard (data or parity) is `ceil(PL / ED)`, with the final data shard zero-padded if `PL` is not evenly divisible by `ED`; parity shards are always exactly this size. To verify and, if necessary, repair a pair, a reader recomputes the CRC-32 of each of the `ED + EP` shards (the data shards being read directly from the following pair bytes, not stored separately) and compares it against the corresponding value from `SC`. Any shard whose checksum does not match is treated as an erasure. If the number of erasures does not exceed `EP`, the missing shards can be reconstructed; if it exceeds `EP`, the corruption is beyond what this feature can repair.
+
+Note that corruption of the `PL`/`SC` header itself (as opposed to the shards it describes) is a narrower failure mode not covered by the Reed-Solomon reconstruction above; the duplicated header is the only protection for that small span of bytes.
+
 ## Limitations
 
 From the details above, several limits on the archive format can be inferred:
 
 * The number of rows in a header is encoded as 16-bits, so a header can have at most 65,535 rows.
 * Header row sizes are encoded as 16-bits, so a row value can have at most 65,535 bytes.
-* Algorithms are all encoded as 8-bits, limiting us to 255 compression algorithms, 255 encryption algorithms, and 255 key derivation functions.
+* Algorithms are all encoded as 8-bits, limiting us to 255 compression algorithms, 255 encryption algorithms, 255 key derivation functions, and 255 ECC algorithms.
+* ECC data and parity shard counts are each encoded as 8-bits, limiting an archive to 255 data shards and 255 parity shards (and, since the underlying `GF(2^8)` field has only 256 elements, at most 255 total shards) per manifest/content pair.
 * File _item position_ (`IP`) values are encoded using 64-bits, limiting file sizes to around 18,446,744,073,709,551,615 bytes.
 * The number of iterations for the KDF is encoded using 32-bits, limiting us to 4,294,967,295 iterations.
 * Directory identifiers are encoded using 32-bits, so at most 4,294,967,295 directories can appear in a single archive.
@@ -366,6 +415,11 @@ From the details above, several limits on the archive format can be inferred:
 The content blocks have a size limit, but that is not relevant since the archive may have an unlimited number of content blocks, and as such the blocks can be sized to any reasonable length.
 
 ## Revision History
+
+### Version 2.0
+
+* Added optional Reed-Solomon erasure coding for self-healing archives; see [Self-Healing (ECC)](#self-healing-ecc). New archive header rows `EC`, `ED`, `EP`, and new per-pair ECC block rows `PL`, `SC`.
+* This is a **major** version bump, not a minor one like the earlier additions below: unlike a new algorithm value in an existing row, the ECC block changes the byte layout of the archive itself (it precedes the manifest/encryption header rather than adding a row to it). An archive is only written as major version `2` when ECC is actually enabled; an archive that does not use ECC is written exactly as before, as major version `1`.
 
 ### Version 1.2
 
