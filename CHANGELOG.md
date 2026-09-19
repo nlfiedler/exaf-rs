@@ -5,7 +5,7 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 This file follows the convention described at
 [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
-## [3.2.0] - 2026-09-18
+## [3.2.0] - 2026-09-19
 ### Added
 - Optional **Reed-Solomon erasure coding** ("self-healing"), allowing an
   archive to repair itself if some of its bytes are later corrupted (e.g. bit
