@@ -25,6 +25,8 @@ This file follows the convention described at
   before performing key derivation.
 - Decryption failures now report `Error::AuthenticationFailed` rather than
   `Error::InternalError`.
+- Upgraded dependencies: `aes-gcm` 0.11, `chacha20poly1305` 0.11, `argon2`
+  0.6, `scrypt` 0.12, and `zstd` 0.14; removed the unused `rand_core`.
 
 ### Added
 - New `Error` variants `AuthenticationFailed`, `TruncatedArchive`, and

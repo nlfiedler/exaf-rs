@@ -71,6 +71,8 @@
 //! the `src/main.rs` file in the source repository.
 //!
 
+use aes_gcm::aead::array::typenum::Unsigned;
+use aes_gcm::aead::{Aead, AeadCore, Generate, KeyInit, KeySizeUser, Nonce, Payload};
 use chrono::prelude::*;
 use std::fmt;
 use std::fs;
@@ -265,28 +267,23 @@ fn sanitize_path<P: AsRef<Path>>(dirty: P) -> PathBuf {
     path
 }
 
+// Generate 16 random bytes for use as a salt.
+fn new_salt() -> Result<Vec<u8>, Error> {
+    argon2::password_hash::try_generate_salt()
+        .map(|salt| salt.to_vec())
+        .map_err(|e| Error::InternalError(format!("random salt generation failed: {}", e)))
+}
+
 ///
 /// Generate a salt appropriate for the given key derivation function.
 ///
 fn generate_salt(kd: &KeyDerivation) -> Result<Vec<u8>, Error> {
     match kd {
-        KeyDerivation::Argon2id => {
-            use argon2::password_hash::{SaltString, rand_core::OsRng};
-            let salt = SaltString::generate(&mut OsRng);
-            let mut buf: Vec<u8> = vec![0; salt.len()];
-            let bytes = salt
-                .decode_b64(&mut buf)
-                .map_err(|e| Error::InternalError(format!("argon2 failed: {}", e)))?;
-            Ok(bytes.to_vec())
-        }
+        // both KDFs take raw salt bytes; use the recommended 16 random bytes
+        // from the system's secure random number generator
+        KeyDerivation::Argon2id => Ok(new_salt()?),
         #[cfg(feature = "scrypt")]
-        KeyDerivation::Scrypt => {
-            // scrypt imposes no salt encoding; use 16 random bytes
-            use argon2::password_hash::rand_core::{OsRng, RngCore};
-            let mut salt = vec![0u8; 16];
-            OsRng.fill_bytes(&mut salt);
-            Ok(salt)
-        }
+        KeyDerivation::Scrypt => Ok(new_salt()?),
         KeyDerivation::None => Err(Error::UnsupportedKeyAlgo(255)),
     }
 }
@@ -405,7 +402,8 @@ fn derive_key(
                 )));
             }
             let mut output: Vec<u8> = vec![0; params.tag_length as usize];
-            let sparams = scrypt::Params::new(log_n as u8, r, p, params.tag_length as usize)
+            // the output length is determined by the size of the output slice
+            let sparams = scrypt::Params::new(log_n as u8, r, p)
                 .map_err(|e| Error::InvalidKdfParams(format!("scrypt params: {}", e)))?;
             scrypt::scrypt(password.as_bytes(), salt, &sparams, output.as_mut_slice())
                 .map_err(|e| Error::InternalError(format!("scrypt failed: {}", e)))?;
@@ -413,6 +411,62 @@ fn derive_key(
         }
         KeyDerivation::None => Err(Error::UnsupportedKeyAlgo(255)),
     }
+}
+
+///
+/// Encrypt the given data with the AEAD cipher `A` and a randomly generated
+/// nonce, returning the cipher text and the nonce.
+///
+fn aead_seal<A: Aead + KeyInit>(
+    name: &str,
+    key: &[u8],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let cipher = aead_cipher::<A>(name, key)?;
+    let nonce = Nonce::<A>::generate();
+    let ciphertext = cipher
+        .encrypt(&nonce, Payload { msg: data, aad })
+        .map_err(|e| Error::InternalError(format!("{} failed: {}", name, e)))?;
+    Ok((ciphertext, nonce.to_vec()))
+}
+
+///
+/// Decrypt and authenticate the given data with the AEAD cipher `A`.
+///
+fn aead_open<A: Aead + KeyInit>(
+    name: &str,
+    key: &[u8],
+    data: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let cipher = aead_cipher::<A>(name, key)?;
+    // the nonce comes from the (untrusted) archive header; verify its length
+    // matches the cipher rather than trusting it
+    let nonce = Nonce::<A>::try_from(nonce).map_err(|_| {
+        Error::InvalidKdfParams(format!(
+            "{} requires a {}-byte nonce, got {}",
+            name,
+            <A as AeadCore>::NonceSize::USIZE,
+            nonce.len()
+        ))
+    })?;
+    cipher
+        .decrypt(&nonce, Payload { msg: data, aad })
+        .map_err(|_| Error::AuthenticationFailed)
+}
+
+// Construct the AEAD cipher `A` from the given key, verifying its length.
+fn aead_cipher<A: KeyInit>(name: &str, key: &[u8]) -> Result<A, Error> {
+    A::new_from_slice(key).map_err(|_| {
+        Error::InvalidKdfParams(format!(
+            "{} requires a {}-byte key, got {}",
+            name,
+            <A as KeySizeUser>::KeySize::USIZE,
+            key.len()
+        ))
+    })
 }
 
 ///
@@ -428,43 +482,9 @@ fn encrypt_data(
     aad: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
     match ea {
-        Encryption::AES256GCM => {
-            use aes_gcm::{
-                Aes256Gcm, Key,
-                aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-            };
-            if key.len() != 32 {
-                return Err(Error::InvalidKdfParams(format!(
-                    "AES-256-GCM requires a 32-byte key, got {}",
-                    key.len()
-                )));
-            }
-            let key: &Key<Aes256Gcm> = key.into();
-            let cipher = Aes256Gcm::new(key);
-            let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-            let ciphertext = cipher
-                .encrypt(&nonce, Payload { msg: data, aad })
-                .map_err(|e| Error::InternalError(format!("aes_gcm failed: {}", e)))?;
-            Ok((ciphertext, nonce.to_vec()))
-        }
+        Encryption::AES256GCM => aead_seal::<aes_gcm::Aes256Gcm>("AES-256-GCM", key, data, aad),
         Encryption::ChaCha20Poly1305 => {
-            use chacha20poly1305::{
-                ChaCha20Poly1305, Key,
-                aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
-            };
-            if key.len() != 32 {
-                return Err(Error::InvalidKdfParams(format!(
-                    "ChaCha20-Poly1305 requires a 32-byte key, got {}",
-                    key.len()
-                )));
-            }
-            let key: &Key = key.into();
-            let cipher = ChaCha20Poly1305::new(key);
-            let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
-            let ciphertext = cipher
-                .encrypt(&nonce, Payload { msg: data, aad })
-                .map_err(|e| Error::InternalError(format!("chacha20poly1305 failed: {}", e)))?;
-            Ok((ciphertext, nonce.to_vec()))
+            aead_seal::<chacha20poly1305::ChaCha20Poly1305>("ChaCha20-Poly1305", key, data, aad)
         }
         Encryption::None => Err(Error::UnsupportedEncAlgo(255)),
     }
@@ -484,69 +504,15 @@ fn decrypt_data(
 ) -> Result<Vec<u8>, Error> {
     match ea {
         Encryption::AES256GCM => {
-            use aes_gcm::{
-                Aes256Gcm, Key,
-                aead::{
-                    Aead, AeadCore, KeyInit, Payload,
-                    generic_array::{GenericArray, typenum::Unsigned},
-                },
-            };
-            if key.len() != 32 {
-                return Err(Error::InvalidKdfParams(format!(
-                    "AES-256-GCM requires a 32-byte key, got {}",
-                    key.len()
-                )));
-            }
-            let key: &Key<Aes256Gcm> = key.into();
-            let cipher = Aes256Gcm::new(key);
-            // the nonce comes from the (untrusted) archive header; verify its
-            // length matches the cipher to avoid a panic on conversion
-            let nonce_size = <Aes256Gcm as AeadCore>::NonceSize::to_usize();
-            if nonce.len() != nonce_size {
-                return Err(Error::InvalidKdfParams(format!(
-                    "AES-256-GCM requires a {}-byte nonce, got {}",
-                    nonce_size,
-                    nonce.len()
-                )));
-            }
-            let nonce: &GenericArray<u8, <Aes256Gcm as AeadCore>::NonceSize> = nonce.into();
-            let plaintext = cipher
-                .decrypt(nonce, Payload { msg: data, aad })
-                .map_err(|_| Error::AuthenticationFailed)?;
-            Ok(plaintext)
+            aead_open::<aes_gcm::Aes256Gcm>("AES-256-GCM", key, data, nonce, aad)
         }
-        Encryption::ChaCha20Poly1305 => {
-            use chacha20poly1305::{
-                ChaCha20Poly1305, Key,
-                aead::{
-                    Aead, AeadCore, KeyInit, Payload,
-                    generic_array::{GenericArray, typenum::Unsigned},
-                },
-            };
-            if key.len() != 32 {
-                return Err(Error::InvalidKdfParams(format!(
-                    "ChaCha20-Poly1305 requires a 32-byte key, got {}",
-                    key.len()
-                )));
-            }
-            let key: &Key = key.into();
-            let cipher = ChaCha20Poly1305::new(key);
-            // the nonce comes from the (untrusted) archive header; verify its
-            // length matches the cipher to avoid a panic on conversion
-            let nonce_size = <ChaCha20Poly1305 as AeadCore>::NonceSize::to_usize();
-            if nonce.len() != nonce_size {
-                return Err(Error::InvalidKdfParams(format!(
-                    "ChaCha20-Poly1305 requires a {}-byte nonce, got {}",
-                    nonce_size,
-                    nonce.len()
-                )));
-            }
-            let nonce: &GenericArray<u8, <ChaCha20Poly1305 as AeadCore>::NonceSize> = nonce.into();
-            let plaintext = cipher
-                .decrypt(nonce, Payload { msg: data, aad })
-                .map_err(|_| Error::AuthenticationFailed)?;
-            Ok(plaintext)
-        }
+        Encryption::ChaCha20Poly1305 => aead_open::<chacha20poly1305::ChaCha20Poly1305>(
+            "ChaCha20-Poly1305",
+            key,
+            data,
+            nonce,
+            aad,
+        ),
         Encryption::None => Err(Error::UnsupportedEncAlgo(255)),
     }
 }
@@ -1401,13 +1367,12 @@ mod tests {
 
     #[test]
     fn test_generate_salt() -> Result<(), Error> {
-        use argon2::password_hash::{SaltString, rand_core::OsRng};
-        let salt = SaltString::generate(&mut OsRng);
-        let mut buf: Vec<u8> = vec![0; salt.len()];
-        let result = salt.decode_b64(&mut buf);
-        assert!(result.is_ok());
-        let bytes = result.unwrap();
-        assert_eq!(bytes.len(), 16);
+        let first = generate_salt(&KeyDerivation::Argon2id)?;
+        let second = generate_salt(&KeyDerivation::Argon2id)?;
+        assert_eq!(first.len(), 16);
+        assert_eq!(second.len(), 16);
+        assert_ne!(first, second);
+        assert!(generate_salt(&KeyDerivation::None).is_err());
         Ok(())
     }
 
