@@ -5,7 +5,12 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 This file follows the convention described at
 [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [4.0.0] - 2026-12-08
+This release writes encrypted archives in EXAF format version 3 (the crate
+and format versions are numbered independently). Archives written by earlier
+releases remain readable, but encrypted archives written by this release
+cannot be read by earlier releases.
+
 ### Changed
 - **Breaking format change for encrypted archives**: every encrypted
   manifest/content pair is now bound, via the AEAD associated data, to the
