@@ -154,6 +154,13 @@ pub struct Writer<W: Write + Seek> {
     parity_shards: u8,
     // number of bytes committed to the output so far
     bytes_written: u64,
+    // exact bytes of the archive header as last written to the output, which
+    // are bound to every encrypted pair via the AEAD associated data
+    archive_header: Vec<u8>,
+    // zero-based index of the next encrypted manifest/content pair
+    pair_index: u64,
+    // set once finish() has written the final pair; nothing more may follow
+    finished: bool,
 }
 
 impl<W: Write + Seek> Writer<W> {
@@ -168,7 +175,8 @@ impl<W: Write + Seek> Writer<W> {
     /// Construct a new `Writer` with the specified options.
     ///
     pub fn with_options(mut output: W, options: Options) -> Result<Self, Error> {
-        write_archive_header(&mut output, 1, None)?;
+        let archive_header = build_archive_header(1, None)?;
+        output.write_all(&archive_header)?;
         Ok(Self {
             output,
             options,
@@ -191,6 +199,9 @@ impl<W: Write + Seek> Writer<W> {
             #[cfg(feature = "ecc")]
             parity_shards: 0,
             bytes_written: 0,
+            archive_header,
+            pair_index: 0,
+            finished: false,
         })
     }
 
@@ -274,20 +285,28 @@ impl<W: Write + Seek> Writer<W> {
             header.add_u8(TAG_ECC_PARITY_SHARDS, self.parity_shards)?;
             any_rows = true;
         }
-        // ECC inserts a new block ahead of each manifest/content pair, which
-        // an older reader has no way to skip over; bump the major version so
-        // such a reader rejects the archive outright at this check rather
-        // than misinterpreting the ECC block as a manifest header. Archives
-        // that do not use ECC are unaffected and keep reporting version 1.
+        // Encrypted archives bind each pair to the archive header, its index,
+        // and a final-pair flag via the AEAD associated data, which an older
+        // reader would not supply, so they are written as major version 3.
+        // Otherwise, ECC inserts a new block ahead of each manifest/content
+        // pair, which an older reader has no way to skip over; bump the major
+        // version so such a reader rejects the archive outright at this check
+        // rather than misinterpreting the ECC block as a manifest header.
+        // Archives using neither feature keep reporting version 1.
         #[cfg(feature = "ecc")]
-        let major: u8 = if self.ecc != Ecc::None { 2 } else { 1 };
+        let uses_ecc = self.ecc != Ecc::None;
         #[cfg(not(feature = "ecc"))]
-        let major: u8 = 1;
-        write_archive_header(
-            &mut self.output,
-            major,
-            if any_rows { Some(header) } else { None },
-        )?;
+        let uses_ecc = false;
+        let major: u8 = if self.encryption != Encryption::None {
+            VERSION_AUTHENTICATED
+        } else if uses_ecc {
+            2
+        } else {
+            1
+        };
+        self.archive_header =
+            build_archive_header(major, if any_rows { Some(header) } else { None })?;
+        self.output.write_all(&self.archive_header)?;
         Ok(())
     }
 
@@ -341,9 +360,25 @@ impl<W: Write + Seek> Writer<W> {
     ///
     /// Call `finish()` when all file content has been added to the builder.
     ///
+    /// For an encrypted archive, this always writes a final manifest/content
+    /// pair (which may be empty), marking the end of the archive so that a
+    /// reader can detect if the archive has been truncated. Consequently no
+    /// further content may be added once this has been called.
+    ///
     pub fn finish(&mut self) -> Result<(), Error> {
-        if !self.contents.is_empty() {
-            self.process_contents()?;
+        if self.finished {
+            if self.contents.is_empty() {
+                return Ok(());
+            }
+            return Err(Error::Usage(
+                "cannot add content after finish() has been called".into(),
+            ));
+        }
+        if self.secret_key.is_some() {
+            self.process_contents(true)?;
+            self.finished = true;
+        } else if !self.contents.is_empty() {
+            self.process_contents(false)?;
         }
         Ok(())
     }
@@ -352,8 +387,8 @@ impl<W: Write + Seek> Writer<W> {
     /// Process the current bundle of item content, clearing the collection and
     /// resetting the current content position.
     ///
-    fn process_contents(&mut self) -> Result<(), Error> {
-        self.insert_content()?;
+    fn process_contents(&mut self, final_pair: bool) -> Result<(), Error> {
+        self.insert_content(final_pair)?;
         self.contents.clear();
         self.directories.clear();
         self.current_pos = 0;
@@ -414,7 +449,7 @@ impl<W: Write + Seek> Writer<W> {
                 self.contents.push(content);
                 // insert the content and itemcontent rows and start a new
                 // bundle, then continue with the current file
-                self.process_contents()?;
+                self.process_contents(false)?;
                 size -= remainder;
                 itempos += remainder;
             } else {
@@ -513,7 +548,7 @@ impl<W: Write + Seek> Writer<W> {
                 self.contents.push(content);
                 // insert the content and itemcontent rows and start a new
                 // bundle, then continue with the current file
-                self.process_contents()?;
+                self.process_contents(false)?;
                 size -= remainder;
                 itempos += remainder;
             } else {
@@ -539,7 +574,12 @@ impl<W: Write + Seek> Writer<W> {
     // compresses it, produces a manifest to describe the entries in this
     // bundle, optionally encrypts everything, and finally writes to the output.
     //
-    fn insert_content(&mut self) -> Result<(), Error> {
+    fn insert_content(&mut self, final_pair: bool) -> Result<(), Error> {
+        if self.finished {
+            return Err(Error::Usage(
+                "cannot add content after finish() has been called".into(),
+            ));
+        }
         // Allocate a buffer for the compressed data, reusing it each time. For
         // small data sets this makes no observable difference, but for large
         // data sets (e.g. Linux kernel), it makes a huge difference.
@@ -635,7 +675,11 @@ impl<W: Write + Seek> Writer<W> {
         // buffer, rather than writing it straight to the output, means it is
         // included in the ECC protection below when that is also enabled
         if let Some(ref secret) = self.secret_key {
-            let (cipher, nonce) = encrypt_data(&self.encryption, secret, output.as_slice())?;
+            // bind this pair to the archive header, its position in the
+            // archive, and whether it is the last pair (see FORMAT.md)
+            let aad = pair_aad(&self.archive_header, self.pair_index, final_pair);
+            let (cipher, nonce) = encrypt_data(&self.encryption, secret, output.as_slice(), &aad)?;
+            self.pair_index += 1;
             let mut header = HeaderBuilder::new();
             header.add_bytes(TAG_INIT_VECTOR, &nonce)?;
             header.add_u32(TAG_ENCRYPTED_SIZE, cipher.len() as u32)?;
@@ -670,20 +714,16 @@ impl<W: Write + Seek> Writer<W> {
     }
 }
 
-fn write_archive_header<W: Write>(
-    mut output: W,
-    major: u8,
-    rows: Option<HeaderBuilder>,
-) -> Result<(), Error> {
-    let version = [b'E', b'X', b'A', b'F', major, 1];
-    output.write_all(&version)?;
+// Serialize the archive header (magic, version, and header rows) to bytes.
+fn build_archive_header(major: u8, rows: Option<HeaderBuilder>) -> Result<Vec<u8>, Error> {
+    let mut output: Vec<u8> = vec![b'E', b'X', b'A', b'F', major, 1];
     if let Some(header) = rows {
-        header.write_header(output)?;
+        header.write_header(&mut output)?;
     } else {
         // an empty header is a header with zero entries
         output.write_all(&[0, 0])?;
     }
-    Ok(())
+    Ok(output)
 }
 
 //
@@ -1057,14 +1097,22 @@ mod tests {
         let mut output: Vec<u8> = vec![];
         builder.write_header(&mut output)?;
         assert_eq!(output.len(), 14);
-        assert_eq!(output[..], [0, 1, 0x12, 0x34, 0, 8, 127, 255, 255, 255, 255, 255, 255, 255]);
+        assert_eq!(
+            output[..],
+            [
+                0, 1, 0x12, 0x34, 0, 8, 127, 255, 255, 255, 255, 255, 255, 255
+            ]
+        );
 
         let mut builder = HeaderBuilder::new();
         builder.add_i64(0x1234, i64::MIN)?;
         let mut output: Vec<u8> = vec![];
         builder.write_header(&mut output)?;
         assert_eq!(output.len(), 14);
-        assert_eq!(output[..], [0, 1, 0x12, 0x34, 0, 8, 128, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            output[..],
+            [0, 1, 0x12, 0x34, 0, 8, 128, 0, 0, 0, 0, 0, 0, 0]
+        );
         Ok(())
     }
 

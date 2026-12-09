@@ -39,6 +39,9 @@ trait VersionedReader {
 
     // Read the given number of bytes into a new vector.
     fn read_n_bytes(&mut self, count: u64) -> Result<Vec<u8>, Error>;
+
+    // Return `true` if there are no more bytes remaining in the input.
+    fn at_eof(&mut self) -> Result<bool, Error>;
 }
 
 //
@@ -363,6 +366,15 @@ impl TryFrom<HeaderMap> for ArchiveHeader {
         let mem_cost = get_header_u32(&value, &TAG_MEM_COST)?;
         let para_cost = get_header_u32(&value, &TAG_PARA_COST)?;
         let tag_length = get_header_u32(&value, &TAG_TAG_LENGTH)?;
+        // a build without the `ecc` feature cannot read the ECC block that
+        // precedes each pair; since a version 3 archive may or may not use
+        // ECC, the version check alone is not sufficient to reject it
+        #[cfg(not(feature = "ecc"))]
+        if let Some(algo) = get_header_u8(&value, &TAG_ECC_ALGO)?
+            && algo != 0
+        {
+            return Err(Error::UnsupportedEccAlgo(algo));
+        }
         #[cfg(feature = "ecc")]
         let ecc_algo =
             get_header_u8(&value, &TAG_ECC_ALGO)?.map_or(Ok(Ecc::None), Ecc::try_from)?;
@@ -553,6 +565,14 @@ impl<R: Read + Seek> VersionedReader for ReaderV1<R> {
         }
         Ok(content)
     }
+
+    fn at_eof(&mut self) -> Result<bool, Error> {
+        let input = self.input.get_mut();
+        let current = input.stream_position()?;
+        let end = input.seek(SeekFrom::End(0))?;
+        input.seek(SeekFrom::Start(current))?;
+        Ok(current >= end)
+    }
 }
 
 ///
@@ -576,14 +596,33 @@ pub struct Reader {
     // buffered content, if any (this includes entries and file content)
     // content: Option<Vec<u8>>,
     content: Option<std::io::Cursor<Vec<u8>>>,
+    // major version number of the archive format
+    major: u8,
+    // exact bytes of the archive header, bound to each encrypted pair via the
+    // AEAD associated data in version 3 (and later) archives
+    header_bytes: Vec<u8>,
+    // zero-based index of the next encrypted pair
+    pair_index: u64,
+    // set once the final pair of an authenticated archive has been read
+    saw_final: bool,
+    // set once the end of the input has been reached, after which there are
+    // no more manifests to be read (and any truncation was already reported)
+    reached_end: bool,
+    // set if any encrypted pair failed authentication, in which case an error
+    // has already been reported and truncation is not reported in addition
+    auth_failed: bool,
 }
 
 impl Reader {
     ///
     /// Create a new Reader with the given versioned reader.
     ///
-    fn new(mut input: Box<dyn VersionedReader>) -> Result<Self, Error> {
-        let rows = input.read_next_header()?;
+    fn new(
+        input: Box<dyn VersionedReader>,
+        rows: HeaderMap,
+        major: u8,
+        header_bytes: Vec<u8>,
+    ) -> Result<Self, Error> {
         let header = ArchiveHeader::try_from(rows)?;
         Ok(Self {
             reader: input,
@@ -591,7 +630,35 @@ impl Reader {
             secret_key: None,
             block_size: None,
             content: None,
+            major,
+            header_bytes,
+            pair_index: 0,
+            saw_final: false,
+            reached_end: false,
+            auth_failed: false,
         })
+    }
+
+    // Return `true` if this is an encrypted archive in which every pair must
+    // be encrypted and bound to the header, its index, and the final flag.
+    fn is_authenticated(&self) -> bool {
+        self.major >= VERSION_AUTHENTICATED && self.is_encrypted()
+    }
+
+    // Called when the input has no further pairs: for an authenticated
+    // archive, the final pair must have been seen, otherwise the archive was
+    // truncated (possibly to nothing more than the archive header). This is
+    // reported only once, so that iterating callers do not loop forever.
+    fn end_of_pairs(&mut self) -> Result<Option<Manifest>, Error> {
+        if self.reached_end {
+            return Ok(None);
+        }
+        self.reached_end = true;
+        if self.is_authenticated() && !self.saw_final && !self.auth_failed {
+            Err(Error::TruncatedArchive)
+        } else {
+            Ok(None)
+        }
     }
 
     ///
@@ -620,6 +687,14 @@ impl Reader {
                 .mem_cost(self.header.mem_cost)
                 .para_cost(self.header.para_cost)
                 .tag_length(self.header.tag_length);
+            // every supported cipher takes a 256-bit key; reject anything else
+            // before performing the (expensive) key derivation
+            if params.tag_length != CIPHER_KEY_LENGTH {
+                return Err(Error::InvalidKdfParams(format!(
+                    "tag length must be {}, got {}",
+                    CIPHER_KEY_LENGTH, params.tag_length
+                )));
+            }
             self.secret_key = Some(derive_key(&kd, password, salt, &params)?);
             Ok(())
         } else {
@@ -775,12 +850,32 @@ impl Reader {
                 "encrypted archive, call enable_encryption()".into(),
             ));
         };
+        // in version 3 (and later) archives, each pair is bound to the archive
+        // header, its index, and whether it is the last thing in the archive;
+        // whether this is the final pair is inferred from reaching the end of
+        // the input, such that a truncated archive fails authentication
+        let (aad, final_pair) = if self.is_authenticated() {
+            if self.saw_final {
+                return Err(Error::AuthenticationFailed);
+            }
+            let final_pair = self.reader.at_eof()?;
+            (
+                pair_aad(&self.header_bytes, self.pair_index, final_pair),
+                final_pair,
+            )
+        } else {
+            (vec![], false)
+        };
         let plain = decrypt_data(
             &self.header.enc_algo,
             secret,
             cipher,
             &encrypted.init_vector,
-        )?;
+            &aad,
+        )
+        .inspect_err(|_| self.auth_failed = true)?;
+        self.pair_index += 1;
+        self.saw_final = final_pair;
         let mut cursor = std::io::Cursor::new(plain);
         let rows = read_header(&mut cursor)?;
         let manifest = Manifest::try_from(rows)?;
@@ -809,6 +904,9 @@ impl Reader {
                 "you forgot to call read_content()".into(),
             ));
         }
+        if self.reached_end {
+            return Ok(None);
+        }
         #[cfg(feature = "ecc")]
         if self.header.ecc_algo != Ecc::None {
             return self.read_next_manifest_with_ecc();
@@ -823,6 +921,9 @@ impl Reader {
                     let manifest = self.decrypt_and_cache_manifest(&encrypted, &cipher)?;
                     Ok(Some(manifest))
                 } else {
+                    if self.is_authenticated() {
+                        return Err(Error::UnencryptedBlock);
+                    }
                     let manifest = Manifest::try_from(rows)?;
                     // discard any previously cached content and set the next
                     // block size so that we know how to read the content
@@ -832,10 +933,10 @@ impl Reader {
                 }
             }
             Err(err) => match err {
-                Error::UnexpectedEof => Ok(None),
+                Error::UnexpectedEof => self.end_of_pairs(),
                 Error::IOError(ioerr) => {
                     if ioerr.kind() == ErrorKind::UnexpectedEof {
-                        Ok(None)
+                        self.end_of_pairs()
                     } else {
                         Err(Error::from(ioerr))
                     }
@@ -855,7 +956,7 @@ impl Reader {
     fn read_next_manifest_with_ecc(&mut self) -> Result<Option<Manifest>, Error> {
         let payload = match self.read_ecc_block()? {
             Some(p) => p,
-            None => return Ok(None),
+            None => return self.end_of_pairs(),
         };
         let mut cursor = std::io::Cursor::new(payload);
         let rows = read_header(&mut cursor)?;
@@ -866,6 +967,9 @@ impl Reader {
             let manifest = self.decrypt_and_cache_manifest(&encrypted, &cipher)?;
             Ok(Some(manifest))
         } else {
+            if self.is_authenticated() {
+                return Err(Error::UnencryptedBlock);
+            }
             let manifest = Manifest::try_from(rows)?;
             let mut buffer: Vec<u8> = vec![];
             cursor.read_to_end(&mut buffer)?;
@@ -1151,22 +1255,30 @@ pub fn from_file<P: AsRef<Path>>(infile: P) -> Result<Reader, Error> {
         return Err(Error::MissingMagic);
     }
     // major version 1 is the base format; version 2 additionally allows an
-    // ECC block ahead of each manifest/content pair (see FORMAT.md). Both are
-    // read the same way from here since the presence of an ECC block is
-    // determined per-archive by the `EC` archive header row, not by the
-    // major version number itself -- the version bump exists solely so that
-    // an older reader, which has no notion of the ECC block, rejects such an
-    // archive outright here rather than misparsing it. A build without the
-    // `ecc` feature has no code path that understands the ECC block either,
-    // so it must reject version 2 for the same reason.
-    #[cfg(feature = "ecc")]
-    let max_major: u8 = 2;
-    #[cfg(not(feature = "ecc"))]
-    let max_major: u8 = 1;
-    if archive_start[4] < 1 || archive_start[4] > max_major {
+    // ECC block ahead of each manifest/content pair, and version 3 binds each
+    // encrypted pair to the archive header, its index, and a final-pair flag
+    // via the AEAD associated data (see FORMAT.md). All are read the same way
+    // from here since the presence of an ECC block is determined per-archive
+    // by the `EC` archive header row, not by the major version number itself
+    // -- the version bumps exist solely so that an older reader, which has no
+    // notion of these changes, rejects such an archive outright here rather
+    // than misparsing it. A build without the `ecc` feature has no code path
+    // that understands the ECC block either, so it must reject version 2 for
+    // the same reason (and version 3 archives that have an `EC` row).
+    let major = archive_start[4];
+    let supported =
+        matches!(major, 1 | VERSION_AUTHENTICATED) || (major == 2 && cfg!(feature = "ecc"));
+    if !supported {
         return Err(Error::UnsupportedVersion);
     }
-    Reader::new(Box::new(ReaderV1::new(input)))
+    // read the archive header rows, then capture the exact header bytes as
+    // they appear in the file, for use as AEAD associated data
+    let rows = read_header(&mut input)?;
+    let header_len = input.stream_position()?;
+    let mut header_bytes = vec![0; header_len as usize];
+    input.seek(SeekFrom::Start(0))?;
+    input.read_exact(&mut header_bytes)?;
+    Reader::new(Box::new(ReaderV1::new(input)), rows, major, header_bytes)
 }
 
 #[cfg(test)]

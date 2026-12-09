@@ -66,9 +66,11 @@ Extracted 3138 files from archive.exa
 
 ### Encryption
 
-With the `--password <PASSWD>` option to the commands listed above, the archive can be encrypted using a passphrase. A secret key will be derived using the [Argon2id](https://en.wikipedia.org/wiki/Argon2) algorithm and a random salt (which is then stored in the archive header), and each run of content in the archive will be encrypted with that secret key and a unique nonce (stored in the header of each manifest) using the AES256-GCM [Authenticated Encryption with Associated Data](https://en.wikipedia.org/wiki/Authenticated_encryption) cipher. The encryption includes both the entry metadata as well as the compressed file content.
+With the `--password <PASSWD>` option to the commands listed above, the archive can be encrypted using a passphrase. A secret key will be derived using the [Argon2id](https://en.wikipedia.org/wiki/Argon2) algorithm and a random salt (which is then stored in the archive header), and each run of content in the archive will be encrypted with that secret key and a unique nonce (stored in the header of each manifest) using the AES256-GCM [Authenticated Encryption with Associated Data](https://en.wikipedia.org/wiki/Authenticated_encryption) cipher. The encryption includes both the entry metadata as well as the compressed file content. Each encrypted run is also bound to the archive header and to its position in the archive, so that truncation, reordering, or other tampering is detected when the archive is read.
 
 If using the crate in your own application, additional algorithms are available.
+
+Since exaf uses only symmetric encryption with 256-bit keys, and no public-key cryptography, it is not vulnerable to the quantum attacks that are driving the migration to post-quantum cryptography; the strength of the passphrase is what matters. See the [Post-Quantum Considerations](./FORMAT.md#post-quantum-considerations) section of the specification for details.
 
 ### Self-Healing (ECC)
 

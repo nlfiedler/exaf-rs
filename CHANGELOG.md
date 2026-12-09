@@ -5,6 +5,33 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 This file follows the convention described at
 [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+### Changed
+- **Breaking format change for encrypted archives**: every encrypted
+  manifest/content pair is now bound, via the AEAD associated data, to the
+  exact archive header bytes, its zero-based index within the archive, and a
+  flag marking the final pair. This detects truncation, reordering, removal,
+  duplication, or splicing of encrypted pairs, and any modification of the
+  archive header, none of which were detected before. Encrypted archives are
+  now written as major format version 3, which older releases cannot read;
+  encrypted archives written by older releases (versions 1 and 2) remain
+  readable, without these protections.
+- `Writer::finish()` on an encrypted archive always writes a final pair (which
+  may be empty), so it must be called exactly once, after all content has been
+  added; adding content afterward is an error.
+- In a version 3 encrypted archive, the reader rejects any pair that is not
+  encrypted, rather than accepting a possibly injected plain-text pair.
+- The reader rejects a key derivation output length (`TL` row) other than 32
+  before performing key derivation.
+- Decryption failures now report `Error::AuthenticationFailed` rather than
+  `Error::InternalError`.
+
+### Added
+- New `Error` variants `AuthenticationFailed`, `TruncatedArchive`, and
+  `UnencryptedBlock`.
+- Documented the format's post-quantum security posture in `FORMAT.md` and
+  `README.md`.
+
 ## [3.2.0] - 2026-09-19
 ### Added
 - Optional **Reed-Solomon erasure coding** ("self-healing"), allowing an

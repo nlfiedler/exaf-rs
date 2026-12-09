@@ -100,13 +100,13 @@ Every Exaf archive starts with a magic number, version, and number of optional h
 |      1 |  `X`  |
 |      2 |  `A`  |
 |      3 |  `F`  |
-|      4 | `0x01` or `0x02` |
+|      4 | `0x01`, `0x02`, or `0x03` |
 |      5 | `0x01` |
 |      6 | vary  |
 |      7 | vary  |
 
 * The first four bytes are the UTF-8 encoded characters `EXAF` which act as the _magic number_ value.
-* Offsets 4 and 5 represent the **major** and **minor** version of the file format. The minor version is currently always `1`. The major version is `1` for an ordinary archive, or `2` if the archive was written with [ECC](#self-healing-ecc) enabled -- a reader that does not understand ECC blocks can then reject such an archive outright at this check, rather than misinterpreting the ECC block as a manifest header. An archive that does not use ECC is unaffected and reports major version `1` as always.
+* Offsets 4 and 5 represent the **major** and **minor** version of the file format. The minor version is currently always `1`. The major version is `3` if the archive is [encrypted](#encryption) (whether or not ECC is enabled), `2` if the archive is not encrypted but was written with [ECC](#self-healing-ecc) enabled, and `1` otherwise. A reader that does not understand ECC blocks, or the associated data that binds encrypted pairs together, can then reject such an archive outright at this check, rather than misinterpreting the ECC block as a manifest header, or failing to decrypt with a confusing error. An archive that uses neither feature is unaffected and reports major version `1` as always. Readers should continue to accept encrypted archives with major version `1` or `2`, which were written before version `3` was introduced, and which are decrypted without any associated data (see [Associated Data](#associated-data)).
 * Offsets 6 and 7 indicate the number of rows of tag/size/value tuples that follow.
     - If the archive header is empty, the bytes at offsets 6 and 7 will be `0`.
 
@@ -298,7 +298,7 @@ Note that an `IP` row _could_ have a 64-bit value, but here it's recorded as a s
 
 ## Encryption
 
-Encryption in the archive is applied on a per manifest/content pair basis. That is, the initial archive header remains the same, with the addition of header rows that describe the encryption. After the archive header, the encrypted content will follow, preceded by a short header. It is allowable to have more than one manifest/content pair with some of them encrypted and some of them not encrypted.
+Encryption in the archive is applied on a per manifest/content pair basis. That is, the initial archive header remains the same, with the addition of header rows that describe the encryption. After the archive header, the encrypted content will follow, preceded by a short header. In an encrypted archive with major version `3`, **every** manifest/content pair must be encrypted, and a reader must reject any pair that is not, since such a pair could have been inserted by anyone. (Older versions of this format permitted mixing encrypted and unencrypted pairs.)
 
 An encrypted manifest is distinguished by the presence of a header row with the tag `ES` (_encrypted size_). Otherwise, it is safe to assume that the manifest and content are not encrypted.
 
@@ -324,22 +324,25 @@ The three optional _cost_ rows are given as parameters to the key-derivation fun
 
 Because the cost rows are simply raw `u32` values, each KDF is free to interpret them as needed. For **scrypt**, the `TC` value is reinterpreted as `log2(N)` (the base-2 logarithm of the CPU/memory cost parameter `N`), the `MC` value as the block size `r`, and the `PC` value as the parallelism `p`. The **defaults** for scrypt are `TC` = `15` (so `N` = 32,768), `MC` = `8`, and `PC` = `1`. A reader must reject parameters that would require an unreasonable amount of memory; scrypt's working memory is approximately `128 * r * N` bytes.
 
-The `TL` row is a value that may be referred to as either the _output length_ or _tag length_, which indicates the number of bytes of desired output from the key derivation function. The **default** in the Argon2 Rust crate is `32` and as such is the default for this format. In fact, for AES-256 encryption you _need_ a key of 32 bytes.
+The `TL` row is a value that may be referred to as either the _output length_ or _tag length_, which indicates the number of bytes of desired output from the key derivation function. The **default** in the Argon2 Rust crate is `32` and as such is the default for this format. For both of the currently defined ciphers (`EA` values `1` and `2`) the `TL` value **must** be `32`, as each requires a 256-bit key; a reader should reject any other value rather than attempt decryption. Any cipher added to this format in the future should likewise use a key of at least 256 bits, for the reasons given in [Post-Quantum Considerations](#post-quantum-considerations).
 
 The basic flow of encryption works like so:
 
 1. A password is used to derive a secret key using a KDF, typically with a random salt.
 1. The derived key is used to perform symmetric-key encryption on the entire manifest/content pair.
-1. Each manifest/content pair will be encrypted with the secret key and a unique nonce.
+1. Each manifest/content pair will be encrypted with the secret key and a unique nonce, along with the [associated data](#associated-data) for that pair.
 1. The nonce and size of the cipher text (encrypted data) is stored in a small header that precedes the encrypted data.
+1. The final pair of the archive is marked as such in its associated data. A writer always emits a final pair when finishing an encrypted archive, even if it has no entries (zero entries and an empty content block).
 
 Similarly, decryption works in this manner:
 
 1. Use the provided password and the salt read from the archive header to derive the secret key.
 1. Read the nonce from the encryption header (the `IV` row in the header described below).
 1. Read the encrypted data (the number of bytes is indicated in the `ES` header row).
-1. Use the secret key and nonce to decrypt the cipher text.
+1. Construct the associated data for the pair, which depends upon whether the end of the archive has been reached.
+1. Use the secret key, nonce, and associated data to decrypt and authenticate the cipher text.
 1. The decrypted data is the original manifest and content pair.
+1. If the end of the archive is reached without having decrypted the final pair, the archive has been truncated and the reader must report an error.
 
 All of this can easily be done in memory since the content block is typically less than 16mb and the manifest _should_ be much smaller than the content. Even a 64mb block is still very small compared to the memory found in modern computers. Note that it will help _significantly_ to allocate a large memory buffer and reuse it during the entire process.
 
@@ -355,6 +358,39 @@ As alluded to above, an encrypted archive will have both the manifest and its co
 The `IV` data will typically be 12 to 16 bytes in length.
 
 As alluded to above, the `ES` value will typically be smaller than 16mb due to compression.
+
+### Associated Data
+
+The authenticated encryption algorithms supported by this format accept _associated data_ that is authenticated, along with the cipher text, but is not itself encrypted or stored with the cipher text. Decryption fails unless the reader supplies exactly the same associated data that the writer used. In archives with major version `3`, every encrypted manifest/content pair uses the following associated data, concatenated in this order:
+
+| Field             | Size   | Description |
+| ----------------- | ------ | ----------- |
+| archive header    | vary   | The exact bytes of the archive header as they appear in the file: the magic number, version, row count, and every header row |
+| pair index        | 8      | Zero-based index of this encrypted pair within the archive, as a big-endian `u64` |
+| final flag        | 1      | `1` if this is the last pair in the archive, otherwise `0` |
+
+This binds each pair to its archive and position, so that without knowing the passphrase it is not possible to undetectably:
+
+* alter any row of the archive header, such as the key derivation parameters or ECC settings;
+* reorder, remove, or duplicate pairs, or splice in pairs from another archive;
+* truncate the archive by removing pairs from the end, or append data after the final pair.
+
+A reader determines the value of the final flag by checking whether the end of the archive immediately follows the cipher text of the pair (or, when ECC is enabled, the protected bytes of the pair). If an attacker removes trailing pairs, the new last pair was encrypted with a final flag of `0` and so fails to decrypt; if the archive ends cleanly without any pair having decrypted with a final flag of `1` (for example, when only the archive header remains), the reader must report the archive as truncated.
+
+Archives with major version `1` or `2` were encrypted without associated data, and offer none of these protections; each pair is decrypted independently with empty associated data.
+
+### Post-Quantum Considerations
+
+The concern over large-scale quantum computers is chiefly about **public-key** cryptography (RSA, Diffie-Hellman, elliptic curves), which Shor's algorithm breaks outright. Encrypted data whose keys were exchanged using those algorithms can be recorded today and decrypted later ("harvest now, decrypt later"), which is what motivates the migration to post-quantum algorithms such as ML-KEM.
+
+Exaf does not use public-key cryptography at all. Encryption is entirely symmetric, using a key derived from a passphrase, and as such the format is not affected by Shor's algorithm. The best known quantum attack on symmetric primitives is Grover's algorithm, which at most halves the effective security level of a key:
+
+* **AES256-GCM** and **ChaCha20-Poly1305** both use 256-bit keys, retaining roughly 128 bits of security against a quantum adversary. This is the level recommended for post-quantum use, and is why 256-bit keys are required by this format (see the `TL` row above). Ciphers with 128-bit keys, which would drop to roughly 64 bits of quantum security, should not be added.
+* The **GCM** and **Poly1305** authentication tags can only be attacked by submitting forgeries to a party holding the key, an online attack that Grover's algorithm does not meaningfully accelerate.
+* **Argon2id** and **scrypt** are memory-hard functions. A quantum speedup of password guessing would at best be quadratic, and in practice is constrained by the very large amount of quantum memory these functions would demand.
+* The random salt (`SA`) and nonce (`IV`) values are unaffected.
+
+In short, the security of an encrypted archive against both classical and quantum attackers rests on the strength of the **passphrase**: a low-entropy passphrase is the weakest link regardless of the attacker. No changes to the format are needed to address quantum computing.
 
 ## Self-Healing (ECC)
 
@@ -416,6 +452,13 @@ From the details above, several limits on the archive format can be inferred:
 The content blocks have a size limit, but that is not relevant since the archive may have an unlimited number of content blocks, and as such the blocks can be sized to any reasonable length.
 
 ## Revision History
+
+### Version 3.0
+
+* Encrypted manifest/content pairs are now bound to the archive header, their position in the archive, and whether they are the final pair, by way of the AEAD associated data; see [Associated Data](#associated-data). This detects truncation, reordering, removal, duplication, or splicing of pairs, as well as modification of the archive header.
+* Every pair of an encrypted archive must now be encrypted, and an encrypted archive always ends with a pair marked as final, which may be empty.
+* The `TL` row must be `32` for the currently defined ciphers.
+* This is a **major** version bump since an older reader would decrypt without the associated data and fail. Encrypted archives are always written as major version `3`; unencrypted archives are written exactly as before, as major version `1` or `2`.
 
 ### Version 2.0
 

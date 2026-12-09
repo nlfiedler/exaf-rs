@@ -142,6 +142,18 @@ pub enum Error {
     /// can repair.
     #[error("archive corruption exceeds ECC repair capacity")]
     EccUnrecoverable,
+    /// An encrypted block failed authentication: either the passphrase is
+    /// wrong, or the archive was corrupted, reordered, or tampered with.
+    #[error("decryption failed: wrong passphrase, or archive is corrupt or was tampered with")]
+    AuthenticationFailed,
+    /// An encrypted archive ended before its final block; it has been
+    /// truncated, either accidentally or deliberately.
+    #[error("encrypted archive is truncated (final block is missing)")]
+    TruncatedArchive,
+    /// An encrypted archive contained a block that was not encrypted, which
+    /// is not permitted since such a block could have been injected.
+    #[error("unencrypted block found in encrypted archive")]
+    UnencryptedBlock,
     /// A header was missing a required tag row.
     #[error("missing required tag from header: {0}")]
     MissingTag(String),
@@ -405,14 +417,21 @@ fn derive_key(
 
 ///
 /// Encrypt the given data, returning a newly allocated vector of bytes
-/// containing the cipher text, and the nonce that was generated.
+/// containing the cipher text, and the nonce that was generated. The `aad`
+/// (associated data) is authenticated along with the data but not encrypted,
+/// and the exact same bytes must be given to `decrypt_data()`.
 ///
-fn encrypt_data(ea: &Encryption, key: &[u8], data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Error> {
+fn encrypt_data(
+    ea: &Encryption,
+    key: &[u8],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), Error> {
     match ea {
         Encryption::AES256GCM => {
             use aes_gcm::{
                 Aes256Gcm, Key,
-                aead::{Aead, AeadCore, KeyInit, OsRng},
+                aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
             };
             if key.len() != 32 {
                 return Err(Error::InvalidKdfParams(format!(
@@ -424,14 +443,14 @@ fn encrypt_data(ea: &Encryption, key: &[u8], data: &[u8]) -> Result<(Vec<u8>, Ve
             let cipher = Aes256Gcm::new(key);
             let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
             let ciphertext = cipher
-                .encrypt(&nonce, data)
+                .encrypt(&nonce, Payload { msg: data, aad })
                 .map_err(|e| Error::InternalError(format!("aes_gcm failed: {}", e)))?;
             Ok((ciphertext, nonce.to_vec()))
         }
         Encryption::ChaCha20Poly1305 => {
             use chacha20poly1305::{
                 ChaCha20Poly1305, Key,
-                aead::{Aead, AeadCore, KeyInit, OsRng},
+                aead::{Aead, AeadCore, KeyInit, OsRng, Payload},
             };
             if key.len() != 32 {
                 return Err(Error::InvalidKdfParams(format!(
@@ -443,7 +462,7 @@ fn encrypt_data(ea: &Encryption, key: &[u8], data: &[u8]) -> Result<(Vec<u8>, Ve
             let cipher = ChaCha20Poly1305::new(key);
             let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
             let ciphertext = cipher
-                .encrypt(&nonce, data)
+                .encrypt(&nonce, Payload { msg: data, aad })
                 .map_err(|e| Error::InternalError(format!("chacha20poly1305 failed: {}", e)))?;
             Ok((ciphertext, nonce.to_vec()))
         }
@@ -453,15 +472,22 @@ fn encrypt_data(ea: &Encryption, key: &[u8], data: &[u8]) -> Result<(Vec<u8>, Ve
 
 ///
 /// Decrypt the given data, returning a newly allocated vector of bytes
-/// containing the plain text.
+/// containing the plain text. The `aad` must be identical to that given to
+/// `encrypt_data()`, otherwise authentication fails.
 ///
-fn decrypt_data(ea: &Encryption, key: &[u8], data: &[u8], nonce: &[u8]) -> Result<Vec<u8>, Error> {
+fn decrypt_data(
+    ea: &Encryption,
+    key: &[u8],
+    data: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, Error> {
     match ea {
         Encryption::AES256GCM => {
             use aes_gcm::{
                 Aes256Gcm, Key,
                 aead::{
-                    Aead, AeadCore, KeyInit,
+                    Aead, AeadCore, KeyInit, Payload,
                     generic_array::{GenericArray, typenum::Unsigned},
                 },
             };
@@ -485,15 +511,15 @@ fn decrypt_data(ea: &Encryption, key: &[u8], data: &[u8], nonce: &[u8]) -> Resul
             }
             let nonce: &GenericArray<u8, <Aes256Gcm as AeadCore>::NonceSize> = nonce.into();
             let plaintext = cipher
-                .decrypt(nonce, data)
-                .map_err(|e| Error::InternalError(format!("aes_gcm failed: {}", e)))?;
+                .decrypt(nonce, Payload { msg: data, aad })
+                .map_err(|_| Error::AuthenticationFailed)?;
             Ok(plaintext)
         }
         Encryption::ChaCha20Poly1305 => {
             use chacha20poly1305::{
                 ChaCha20Poly1305, Key,
                 aead::{
-                    Aead, AeadCore, KeyInit,
+                    Aead, AeadCore, KeyInit, Payload,
                     generic_array::{GenericArray, typenum::Unsigned},
                 },
             };
@@ -517,12 +543,39 @@ fn decrypt_data(ea: &Encryption, key: &[u8], data: &[u8], nonce: &[u8]) -> Resul
             }
             let nonce: &GenericArray<u8, <ChaCha20Poly1305 as AeadCore>::NonceSize> = nonce.into();
             let plaintext = cipher
-                .decrypt(nonce, data)
-                .map_err(|e| Error::InternalError(format!("chacha20poly1305 failed: {}", e)))?;
+                .decrypt(nonce, Payload { msg: data, aad })
+                .map_err(|_| Error::AuthenticationFailed)?;
             Ok(plaintext)
         }
         Encryption::None => Err(Error::UnsupportedEncAlgo(255)),
     }
+}
+
+// Major format version at which every encrypted manifest/content pair is
+// bound to the archive header, its position in the archive, and whether it is
+// the final pair, by way of the AEAD associated data (see `pair_aad()`).
+const VERSION_AUTHENTICATED: u8 = 3;
+
+// Length in bytes of the AEAD key for every supported cipher.
+const CIPHER_KEY_LENGTH: u32 = 32;
+
+///
+/// Build the AEAD associated data for an encrypted manifest/content pair in a
+/// version 3 (or later) archive: the exact bytes of the archive header (magic,
+/// version, and header rows), followed by the zero-based index of the pair as
+/// a big-endian `u64`, followed by a single byte that is `1` for the final
+/// pair in the archive and `0` otherwise.
+///
+/// This prevents encrypted pairs from being reordered, dropped, duplicated,
+/// or moved between archives, prevents the archive from being truncated, and
+/// prevents the archive header from being altered, without detection.
+///
+fn pair_aad(archive_header: &[u8], index: u64, final_pair: bool) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(archive_header.len() + 9);
+    aad.extend_from_slice(archive_header);
+    aad.extend_from_slice(&index.to_be_bytes());
+    aad.push(u8::from(final_pair));
+    aad
 }
 
 ///
@@ -1058,7 +1111,7 @@ const TAG_TIME_COST: u16 = 0x5443;
 const TAG_MEM_COST: u16 = 0x4d43;
 const TAG_PARA_COST: u16 = 0x5043;
 const TAG_TAG_LENGTH: u16 = 0x544c;
-#[cfg(feature = "ecc")]
+// (needed even without the `ecc` feature, so the reader can reject ECC archives)
 const TAG_ECC_ALGO: u16 = 0x4543;
 #[cfg(feature = "ecc")]
 const TAG_ECC_DATA_SHARDS: u16 = 0x4544;
@@ -1425,11 +1478,23 @@ mod tests {
         // a wrong-length key must yield an error rather than panicking on the
         // conversion to an AES-256 key
         let short_key = vec![0u8; 16];
-        let result = decrypt_data(&Encryption::AES256GCM, &short_key, &[0u8; 32], &[0u8; 12]);
+        let result = decrypt_data(
+            &Encryption::AES256GCM,
+            &short_key,
+            &[0u8; 32],
+            &[0u8; 12],
+            &[],
+        );
         assert!(matches!(result, Err(Error::InvalidKdfParams(_))));
         // a wrong-length nonce must likewise yield an error
         let good_key = vec![0u8; 32];
-        let result = decrypt_data(&Encryption::AES256GCM, &good_key, &[0u8; 32], &[0u8; 8]);
+        let result = decrypt_data(
+            &Encryption::AES256GCM,
+            &good_key,
+            &[0u8; 32],
+            &[0u8; 8],
+            &[],
+        );
         assert!(matches!(result, Err(Error::InvalidKdfParams(_))));
         Ok(())
     }
@@ -1442,15 +1507,19 @@ mod tests {
         let secret = derive_key(&KeyDerivation::Argon2id, password, &salt, &params)?;
         let input = "mary had a little lamb whose fleece was white as snow";
         assert_eq!(input.len(), 53);
-        let (cipher, nonce) = encrypt_data(&Encryption::AES256GCM, &secret, input.as_bytes())?;
+        let (cipher, nonce) =
+            encrypt_data(&Encryption::AES256GCM, &secret, input.as_bytes(), b"aad")?;
         // the cipher text will be larger than the input due to the
         // authentication tag, and possibly the encryption algorithm
         assert_eq!(cipher.len(), 69);
         // the nonce is usually around 12 bytes, not really important
         assert_eq!(nonce.len(), 12);
-        let plain = decrypt_data(&Encryption::AES256GCM, &secret, &cipher, &nonce)?;
+        let plain = decrypt_data(&Encryption::AES256GCM, &secret, &cipher, &nonce, b"aad")?;
         // the part that matters -- the data can make the roundtrip
         assert_eq!(plain, input.as_bytes());
+        // different associated data must fail authentication
+        let result = decrypt_data(&Encryption::AES256GCM, &secret, &cipher, &nonce, b"bad");
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
         Ok(())
     }
 
@@ -1462,19 +1531,50 @@ mod tests {
         let secret = derive_key(&KeyDerivation::Argon2id, password, &salt, &params)?;
         let input = "mary had a little lamb whose fleece was white as snow";
         assert_eq!(input.len(), 53);
-        let (cipher, nonce) =
-            encrypt_data(&Encryption::ChaCha20Poly1305, &secret, input.as_bytes())?;
+        let (cipher, nonce) = encrypt_data(
+            &Encryption::ChaCha20Poly1305,
+            &secret,
+            input.as_bytes(),
+            b"aad",
+        )?;
         // the cipher text is the input plus the 16-byte Poly1305 tag
         assert_eq!(cipher.len(), 69);
         // ChaCha20-Poly1305 uses a 96-bit (12-byte) nonce
         assert_eq!(nonce.len(), 12);
-        let plain = decrypt_data(&Encryption::ChaCha20Poly1305, &secret, &cipher, &nonce)?;
+        let plain = decrypt_data(
+            &Encryption::ChaCha20Poly1305,
+            &secret,
+            &cipher,
+            &nonce,
+            b"aad",
+        )?;
         assert_eq!(plain, input.as_bytes());
+        // different associated data must fail authentication
+        let result = decrypt_data(
+            &Encryption::ChaCha20Poly1305,
+            &secret,
+            &cipher,
+            &nonce,
+            b"bad",
+        );
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
         // a wrong-length key or nonce must error rather than panic
         let short_key = vec![0u8; 16];
-        let result = decrypt_data(&Encryption::ChaCha20Poly1305, &short_key, &cipher, &nonce);
+        let result = decrypt_data(
+            &Encryption::ChaCha20Poly1305,
+            &short_key,
+            &cipher,
+            &nonce,
+            b"aad",
+        );
         assert!(matches!(result, Err(Error::InvalidKdfParams(_))));
-        let result = decrypt_data(&Encryption::ChaCha20Poly1305, &secret, &cipher, &[0u8; 8]);
+        let result = decrypt_data(
+            &Encryption::ChaCha20Poly1305,
+            &secret,
+            &cipher,
+            &[0u8; 8],
+            b"aad",
+        );
         assert!(matches!(result, Err(Error::InvalidKdfParams(_))));
         Ok(())
     }
@@ -2110,6 +2210,340 @@ mod tests {
 
         let result = super::reader::from_file(&archive);
         assert!(matches!(result, Err(Error::UnsupportedVersion)));
+        Ok(())
+    }
+
+    // archive path, pair boundary offsets, and the content of each file
+    type MultiPairArchive = (PathBuf, Vec<u64>, Vec<Vec<u8>>);
+
+    // Build an encrypted archive (optionally with ECC) containing several
+    // manifest/content pairs, returning the path to the archive along with
+    // the byte offsets of the pair boundaries: the first offset is the end of
+    // the archive header, the last is the end of the archive, and each one in
+    // between is where a pair begins.
+    fn build_multi_pair_encrypted(dir: &Path, ecc: bool) -> Result<MultiPairArchive, Error> {
+        let srcdir = dir.join("src");
+        std::fs::create_dir_all(&srcdir)?;
+        let archive = dir.join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let options = super::writer::Options::new().compression(Compression::None);
+        let mut builder = super::writer::Writer::with_options(output, options)?;
+        if ecc {
+            #[cfg(feature = "ecc")]
+            builder.enable_ecc(10, 2)?;
+        }
+        builder.enable_encryption(KeyDerivation::Argon2id, Encryption::AES256GCM, "Passw0rd!")?;
+        // the writer writes directly to the (unbuffered) file, so its length
+        // reveals where each pair ends as content is added
+        let mut offsets = vec![std::fs::metadata(&archive)?.len()];
+        let mut contents = vec![];
+        for i in 0..5u32 {
+            let file = srcdir.join(format!("file-{}.bin", i));
+            let content: Vec<u8> = (0..1500u32).map(|j| ((i * 7 + j) % 251) as u8).collect();
+            std::fs::write(&file, &content)?;
+            contents.push(content);
+            builder.add_file(&file, None)?;
+            let len = std::fs::metadata(&archive)?.len();
+            if len != *offsets.last().unwrap() {
+                offsets.push(len);
+            }
+        }
+        builder.finish()?;
+        offsets.push(std::fs::metadata(&archive)?.len());
+        // need at least three pairs for the reordering tests to be meaningful
+        assert!(offsets.len() >= 4, "too few pairs: {:?}", offsets);
+        Ok((archive, offsets, contents))
+    }
+
+    fn extract_encrypted(archive: &Path, outdir: &Path) -> Result<u64, Error> {
+        let mut reader = super::reader::from_file(archive)?;
+        reader.enable_encryption("Passw0rd!")?;
+        reader.extract_all(outdir)
+    }
+
+    fn list_encrypted(archive: &Path) -> Result<Vec<Entry>, Error> {
+        let mut reader = super::reader::Entries::new(archive)?;
+        reader.enable_encryption("Passw0rd!")?;
+        reader.collect()
+    }
+
+    #[test]
+    fn test_encrypted_archive_is_version_3() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, _, contents) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let bytes = std::fs::read(&archive)?;
+        assert_eq!(bytes[4], VERSION_AUTHENTICATED);
+        assert_eq!(list_encrypted(&archive)?.len(), 5);
+        let outdir = tempdir()?;
+        assert_eq!(extract_encrypted(&archive, outdir.path())?, 5);
+        for (i, expected) in contents.iter().enumerate() {
+            let actual = std::fs::read(outdir.path().join(format!("file-{}.bin", i)))?;
+            assert_eq!(&actual, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_empty_archive() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.enable_encryption(
+            KeyDerivation::Argon2id,
+            Encryption::ChaCha20Poly1305,
+            "Passw0rd!",
+        )?;
+        builder.finish()?;
+        // calling finish() again is harmless
+        builder.finish()?;
+        assert!(list_encrypted(&archive)?.is_empty());
+        assert_eq!(extract_encrypted(&archive, outdir.path())?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_no_content_after_finish() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let output = std::fs::File::create(&archive)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.enable_encryption(KeyDerivation::Argon2id, Encryption::AES256GCM, "Passw0rd!")?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-a.txt", None)?;
+        builder.finish()?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-b.txt", None)?;
+        assert!(matches!(builder.finish(), Err(Error::Usage(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_truncation_detected() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, offsets, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let original = std::fs::read(&archive)?;
+        let truncated = workdir.path().join("truncated.exa");
+
+        // drop the final pair, cleanly on a pair boundary
+        let cut = offsets[offsets.len() - 2] as usize;
+        std::fs::write(&truncated, &original[..cut])?;
+        let outdir = tempdir()?;
+        let result = extract_encrypted(&truncated, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+        assert!(list_encrypted(&truncated).is_err());
+
+        // drop every pair, leaving only the archive header
+        std::fs::write(&truncated, &original[..offsets[0] as usize])?;
+        let result = extract_encrypted(&truncated, outdir.path());
+        assert!(matches!(result, Err(Error::TruncatedArchive)));
+        assert!(matches!(
+            list_encrypted(&truncated),
+            Err(Error::TruncatedArchive)
+        ));
+        // the error is reported once, and then the iterator ends
+        let mut reader = super::reader::Entries::new(&truncated)?;
+        reader.enable_encryption("Passw0rd!")?;
+        assert!(matches!(reader.next(), Some(Err(Error::TruncatedArchive))));
+        assert!(reader.next().is_none());
+
+        // cut off part way through the final pair
+        std::fs::write(&truncated, &original[..original.len() - 1])?;
+        assert!(extract_encrypted(&truncated, outdir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_trailing_garbage_detected() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, _, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let mut bytes = std::fs::read(&archive)?;
+        // append an empty (zero row) header after the final pair, so the
+        // final pair is no longer the last thing in the archive
+        bytes.extend_from_slice(&[0, 0]);
+        std::fs::write(&archive, &bytes)?;
+        let outdir = tempdir()?;
+        let result = extract_encrypted(&archive, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_wrong_password_listing_terminates() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, _, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let mut reader = super::reader::Entries::new(&archive)?;
+        reader.enable_encryption("wrong")?;
+        // every pair fails to decrypt, then iteration ends
+        let results: Vec<Result<Entry, Error>> = reader.take(100).collect();
+        assert!(results.len() < 100);
+        assert!(!results.is_empty());
+        // and truncation is not misreported on top of the failures
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(Error::AuthenticationFailed)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_reordering_detected() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, offsets, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let original = std::fs::read(&archive)?;
+        let pair = |i: usize| &original[offsets[i] as usize..offsets[i + 1] as usize];
+        let header = &original[..offsets[0] as usize];
+        let tail = &original[offsets[2] as usize..];
+        let tampered = workdir.path().join("tampered.exa");
+        let outdir = tempdir()?;
+
+        // swap the first two pairs
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(pair(1));
+        bytes.extend_from_slice(pair(0));
+        bytes.extend_from_slice(tail);
+        std::fs::write(&tampered, &bytes)?;
+        let result = extract_encrypted(&tampered, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+
+        // drop the first pair
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(&original[offsets[1] as usize..]);
+        std::fs::write(&tampered, &bytes)?;
+        let result = extract_encrypted(&tampered, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+
+        // duplicate the first pair
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(pair(0));
+        bytes.extend_from_slice(&original[offsets[0] as usize..]);
+        std::fs::write(&tampered, &bytes)?;
+        let result = extract_encrypted(&tampered, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_header_tampering_detected() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, _, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let mut bytes = std::fs::read(&archive)?;
+        // altering the (unused) minor version byte changes only the header
+        bytes[5] ^= 0xff;
+        let tampered = workdir.path().join("tampered.exa");
+        std::fs::write(&tampered, &bytes)?;
+        let outdir = tempdir()?;
+        let result = extract_encrypted(&tampered, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_encrypted_rejects_unencrypted_pair() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, offsets, _) = build_multi_pair_encrypted(workdir.path(), false)?;
+        let original = std::fs::read(&archive)?;
+
+        // build a plain archive whose single pair will be injected
+        let plain = workdir.path().join("plain.exa");
+        let output = std::fs::File::create(&plain)?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file("test/fixtures/version1/tiny_tree/file-a.txt", None)?;
+        builder.finish()?;
+        let plain_bytes = std::fs::read(&plain)?;
+        // an empty archive header is the 6 byte prelude plus 2 byte row count
+        let plain_pair = &plain_bytes[8..];
+
+        let mut bytes = original[..offsets[0] as usize].to_vec();
+        bytes.extend_from_slice(plain_pair);
+        bytes.extend_from_slice(&original[offsets[0] as usize..]);
+        let tampered = workdir.path().join("tampered.exa");
+        std::fs::write(&tampered, &bytes)?;
+        let outdir = tempdir()?;
+        let result = extract_encrypted(&tampered, outdir.path());
+        assert!(matches!(result, Err(Error::UnencryptedBlock)));
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_encrypted_ecc_truncation_detected() -> Result<(), Error> {
+        let workdir = tempdir()?;
+        let (archive, offsets, contents) = build_multi_pair_encrypted(workdir.path(), true)?;
+        let original = std::fs::read(&archive)?;
+        assert_eq!(original[4], VERSION_AUTHENTICATED);
+        let outdir = tempdir()?;
+        assert_eq!(extract_encrypted(&archive, outdir.path())?, 5);
+        let actual = std::fs::read(outdir.path().join("file-4.bin"))?;
+        assert_eq!(actual, contents[4]);
+
+        let truncated = workdir.path().join("truncated.exa");
+        let cut = offsets[offsets.len() - 2] as usize;
+        std::fs::write(&truncated, &original[..cut])?;
+        let outdir = tempdir()?;
+        let result = extract_encrypted(&truncated, outdir.path());
+        assert!(matches!(result, Err(Error::AuthenticationFailed)));
+
+        std::fs::write(&truncated, &original[..offsets[0] as usize])?;
+        let result = extract_encrypted(&truncated, outdir.path());
+        assert!(matches!(result, Err(Error::TruncatedArchive)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_legacy_encrypted_v1_archive() -> Result<(), Error> {
+        // written by exaf-rs 3.2.0, before pairs were bound via associated data
+        let archive = Path::new("test/fixtures/version1/encrypted_tiny_tree.exa");
+        assert_eq!(std::fs::read(archive)?[4], 1);
+        let outdir = tempdir()?;
+        extract_encrypted(archive, outdir.path())?;
+        let actual = std::fs::read_to_string(outdir.path().join("tiny_tree").join("file-a.txt"))?;
+        assert_eq!(actual, "mary had a little lamb\n");
+        Ok(())
+    }
+
+    #[cfg(feature = "ecc")]
+    #[test]
+    fn test_read_legacy_encrypted_v2_ecc_archive() -> Result<(), Error> {
+        // written by exaf-rs 3.2.0, before pairs were bound via associated data
+        let archive = Path::new("test/fixtures/version2/encrypted_ecc_tiny_tree.exa");
+        assert_eq!(std::fs::read(archive)?[4], 2);
+        let outdir = tempdir()?;
+        extract_encrypted(archive, outdir.path())?;
+        let actual = std::fs::read_to_string(outdir.path().join("tiny_tree").join("file-a.txt"))?;
+        assert_eq!(actual, "mary had a little lamb\n");
+        Ok(())
+    }
+
+    #[test]
+    fn test_reader_rejects_bad_tag_length() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        let mut bytes: Vec<u8> = vec![b'E', b'X', b'A', b'F', 3, 1, 0, 4];
+        bytes.extend_from_slice(&[0x45, 0x41, 0, 1, 1]); // EA = AES256-GCM
+        bytes.extend_from_slice(&[0x4b, 0x44, 0, 1, 1]); // KD = Argon2id
+        bytes.extend_from_slice(&[0x53, 0x41, 0, 16]); // SA = 16 bytes
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes.extend_from_slice(&[0x54, 0x4c, 0, 1, 16]); // TL = 16
+        std::fs::write(&archive, &bytes)?;
+        let mut reader = super::reader::from_file(&archive)?;
+        let result = reader.enable_encryption("Passw0rd!");
+        assert!(matches!(result, Err(Error::InvalidKdfParams(_))));
+        Ok(())
+    }
+
+    // A build without the `ecc` feature must reject a version 3 archive that
+    // has an ECC block ahead of each pair, as signaled by the `EC` row.
+    #[cfg(not(feature = "ecc"))]
+    #[test]
+    fn test_reader_rejects_v3_ecc_without_feature() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let archive = outdir.path().join("archive.exa");
+        std::fs::write(
+            &archive,
+            [b'E', b'X', b'A', b'F', 3, 1, 0, 1, 0x45, 0x43, 0, 1, 1],
+        )?;
+        let result = super::reader::from_file(&archive);
+        assert!(matches!(result, Err(Error::UnsupportedEccAlgo(1))));
         Ok(())
     }
 }
