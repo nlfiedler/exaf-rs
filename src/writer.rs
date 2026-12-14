@@ -322,12 +322,12 @@ impl<W: Write + Seek> Writer<W> {
         subdirs.push((0, basepath.as_ref().to_path_buf()));
         while let Some((parent, currdir)) = subdirs.pop() {
             let dir_id = self.add_directory(&currdir, parent)?;
-            let readdir = fs::read_dir(currdir)?;
+            let readdir = fs::read_dir(&currdir).with_path(&currdir)?;
             for entry_result in readdir {
-                let entry = entry_result?;
+                let entry = entry_result.with_path(&currdir)?;
                 let path = entry.path();
                 // DirEntry.metadata() does not follow symlinks and that is good
-                let metadata = entry.metadata()?;
+                let metadata = entry.metadata().with_path(&path)?;
                 if metadata.is_dir() {
                     subdirs.push((dir_id, path));
                 } else if metadata.is_file() {
@@ -419,14 +419,11 @@ impl<W: Write + Seek> Writer<W> {
     /// **Note:** Remember to call `finish()` when done adding content.
     ///
     pub fn add_file<P: AsRef<Path>>(&mut self, path: P, parent: Option<u32>) -> Result<(), Error> {
+        // fail early (and without altering any state) if the file is missing
+        let file_len = fs::metadata(path.as_ref()).with_path(path.as_ref())?.len();
         self.prev_file_id += 1;
         let mut file_entry = Entry::new(path.as_ref());
         file_entry.parent = parent;
-        let md = fs::metadata(path.as_ref());
-        let file_len = match md.as_ref() {
-            Ok(attr) => attr.len(),
-            Err(_) => 0,
-        };
         file_entry.size = Some(file_len);
         self.files.insert(self.prev_file_id, file_entry);
         // empty files will result in a manifest entry whose size is zero,
@@ -480,14 +477,13 @@ impl<W: Write + Seek> Writer<W> {
         path: P,
         parent: Option<u32>,
     ) -> Result<(), Error> {
+        // fail early (and without altering any state) if the link is missing;
+        // use the length of the link value itself as that is what will be
+        // written to the content bundle
+        let link_len = read_link(path.as_ref())?.len() as u64;
         self.prev_file_id += 1;
         let mut file_entry = Entry::new(path.as_ref());
         file_entry.parent = parent;
-        let md = fs::symlink_metadata(path.as_ref());
-        let link_len = match md.as_ref() {
-            Ok(attr) => attr.len(),
-            Err(_) => 0,
-        };
         file_entry.size = Some(link_len);
         self.files.insert(self.prev_file_id, file_entry);
         // assume that the link value is relatively small and simply add it into
@@ -938,20 +934,39 @@ impl HeaderBuilder {
 // Write the raw (uncompressed) bytes of every incoming content item into the
 // given writer, which is typically a compression encoder wrapping the content
 // buffer. Files and symbolic links are handled the same way.
+//
+// The number of bytes written for each item must match the size recorded when
+// the item was added, otherwise the content positions of every subsequent item
+// in the bundle would be wrong; a file that has shrunk (or a link that has
+// changed) since being added results in an `Error::ShortRead`.
 fn write_contents<W: Write>(writer: &mut W, contents: &[IncomingContent]) -> Result<(), Error> {
     for item in contents.iter() {
-        match item.kind {
+        let actual = match item.kind {
             Kind::Link => {
                 let value = read_link(&item.path)?;
-                writer.write_all(&value)?;
+                if value.len() as u64 == item.size {
+                    writer.write_all(&value)?;
+                }
+                value.len() as u64
             }
             _ => {
                 // files and slices of files are handled the same
-                let mut input = fs::File::open(&item.path)?;
-                input.seek(SeekFrom::Start(item.itempos))?;
+                let mut input = fs::File::open(&item.path).with_path(&item.path)?;
+                input
+                    .seek(SeekFrom::Start(item.itempos))
+                    .with_path(&item.path)?;
                 let mut chunk = input.take(item.size);
-                io::copy(&mut chunk, writer)?;
+                // errors here may come from either reading the input or
+                // writing to the encoder, but the former is far more likely
+                io::copy(&mut chunk, writer).with_path(&item.path)?
             }
+        };
+        if actual != item.size {
+            return Err(Error::ShortRead {
+                path: item.path.clone(),
+                expected: item.size,
+                actual,
+            });
         }
     }
     Ok(())
@@ -1333,5 +1348,122 @@ mod tests {
         );
 
         Ok(())
+    }
+    #[test]
+    fn test_add_file_missing_names_path() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let missing = outdir.path().join("no_such_file.txt");
+        let output = std::fs::File::create(outdir.path().join("archive.exa"))?;
+        let mut builder = super::writer::Writer::new(output)?;
+        match builder.add_file(&missing, None) {
+            Err(Error::PathIOError { path, source }) => {
+                assert_eq!(path, missing);
+                assert_eq!(source.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected PathIOError, got {:?}", other),
+        }
+        // the failed call should leave no trace in the archive
+        assert!(builder.files.is_empty());
+        assert!(builder.contents.is_empty());
+        builder.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_add_symlink_missing_names_path() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let missing = outdir.path().join("no_such_link");
+        let output = std::fs::File::create(outdir.path().join("archive.exa"))?;
+        let mut builder = super::writer::Writer::new(output)?;
+        match builder.add_symlink(&missing, None) {
+            Err(Error::PathIOError { path, .. }) => assert_eq!(path, missing),
+            other => panic!("expected PathIOError, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_removed_before_finish_names_path() -> Result<(), Error> {
+        // file content is not read until the bundle is written, so a file that
+        // disappears in the meantime must be reported by name
+        let outdir = tempdir()?;
+        let victim = outdir.path().join("vanishing.txt");
+        std::fs::write(&victim, b"here today, gone tomorrow")?;
+        let output = std::fs::File::create(outdir.path().join("archive.exa"))?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file(&victim, None)?;
+        std::fs::remove_file(&victim)?;
+        match builder.finish() {
+            Err(Error::PathIOError { path, source }) => {
+                assert_eq!(path, victim);
+                assert_eq!(source.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected PathIOError, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_truncated_before_finish_short_read() -> Result<(), Error> {
+        // a file that shrinks after being added would otherwise silently
+        // misalign the content of every subsequent entry in the bundle
+        let outdir = tempdir()?;
+        let victim = outdir.path().join("shrinking.txt");
+        std::fs::write(&victim, vec![b'a'; 1000])?;
+        let output = std::fs::File::create(outdir.path().join("archive.exa"))?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file(&victim, None)?;
+        std::fs::write(&victim, vec![b'a'; 100])?;
+        match builder.finish() {
+            Err(Error::ShortRead {
+                path,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(path, victim);
+                assert_eq!(expected, 1000);
+                assert_eq!(actual, 100);
+            }
+            other => panic!("expected ShortRead, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_file_slice_beyond_eof_short_read() -> Result<(), Error> {
+        let outdir = tempdir()?;
+        let source = outdir.path().join("small.bin");
+        std::fs::write(&source, vec![b'a'; 100])?;
+        let output = std::fs::File::create(outdir.path().join("archive.exa"))?;
+        let mut builder = super::writer::Writer::new(output)?;
+        builder.add_file_slice(&source, "slice", None, 50, 100)?;
+        match builder.finish() {
+            Err(Error::ShortRead {
+                path,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(path, source);
+                assert_eq!(expected, 100);
+                assert_eq!(actual, 50);
+            }
+            other => panic!("expected ShortRead, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_error_display_includes_path() {
+        let err = Error::PathIOError {
+            path: PathBuf::from("/some/where/file.txt"),
+            source: io::Error::from(io::ErrorKind::NotFound),
+        };
+        assert!(err.to_string().contains("/some/where/file.txt"));
+        let err = Error::ShortRead {
+            path: PathBuf::from("/some/where/file.txt"),
+            expected: 10,
+            actual: 5,
+        };
+        assert!(err.to_string().contains("/some/where/file.txt"));
     }
 }

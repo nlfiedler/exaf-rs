@@ -5,6 +5,25 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 This file follows the convention described at
 [Keep a Changelog](http://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+### Added
+- `Error::PathIOError` carries the path of the file, directory, or symbolic
+  link involved in a failed I/O operation, both when creating and when
+  extracting an archive. Previously such failures were reported as a bare
+  `Error::IOError` with no indication of which file was at fault.
+- `Error::ShortRead` reports a file (or symbolic link) that yielded fewer
+  bytes than expected, such as a file that was truncated after being added.
+
+### Fixed
+- A file that shrank between being added to the `Writer` and its content
+  being written to the archive silently corrupted the contents of every
+  subsequent entry in the same bundle; this is now reported as
+  `Error::ShortRead`. The same applies to a file slice that extends beyond
+  the end of the file.
+- `Writer::add_file()` and `Writer::add_symlink()` now return an error naming
+  the path when the file or link cannot be read, rather than recording it as
+  empty and failing later without context.
+
 ## [4.0.0] - 2026-12-08
 This release writes encrypted archives in EXAF format version 3 (the crate
 and format versions are numbered independently). Archives written by earlier

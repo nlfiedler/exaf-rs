@@ -86,6 +86,30 @@ pub enum Error {
     /// Error occurred during IO related operation.
     #[error("I/O error: {0}")]
     IOError(#[from] std::io::Error),
+    /// Error occurred during an IO related operation on the named file,
+    /// directory, or symbolic link, such as one that was removed while the
+    /// archive was being created.
+    #[error("I/O error on {}: {source}", path.display())]
+    PathIOError {
+        /// Path of the file system entry that was being accessed.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Fewer bytes were read from a file (or symbolic link) than were expected,
+    /// typically because it was truncated or modified while the archive was
+    /// being created, or because a file slice extends beyond the end of the
+    /// file.
+    #[error("{}: expected {expected} bytes but read {actual} (changed while archiving?)", path.display())]
+    ShortRead {
+        /// Path of the file or symbolic link that was being read.
+        path: PathBuf,
+        /// Number of bytes expected to be read.
+        expected: u64,
+        /// Number of bytes actually read.
+        actual: u64,
+    },
     /// Error occurred decoding a UTF-8 string from bytes.
     #[error("UTF-8 error: {0}")]
     FromUtf8Error(#[from] std::string::FromUtf8Error),
@@ -168,6 +192,22 @@ pub enum Error {
 }
 
 ///
+/// Attach a file system path to an I/O error, producing `Error::PathIOError`.
+///
+trait PathContext<T> {
+    fn with_path<P: AsRef<Path>>(self, path: P) -> Result<T, Error>;
+}
+
+impl<T> PathContext<T> for Result<T, std::io::Error> {
+    fn with_path<P: AsRef<Path>>(self, path: P) -> Result<T, Error> {
+        self.map_err(|source| Error::PathIOError {
+            path: path.as_ref().to_path_buf(),
+            source,
+        })
+    }
+}
+
+///
 /// Return the last part of the path, converting to a String.
 ///
 fn get_file_name<P: AsRef<Path>>(path: P) -> String {
@@ -188,7 +228,7 @@ fn get_file_name<P: AsRef<Path>>(path: P) -> String {
 fn read_link(path: &Path) -> Result<Vec<u8>, Error> {
     // convert whatever value returned by the OS into raw bytes without string conversion
     use os_str_bytes::OsStringBytes;
-    let value = fs::read_link(path)?;
+    let value = fs::read_link(path).with_path(path)?;
     Ok(value.into_os_string().into_raw_vec())
 }
 
@@ -207,9 +247,9 @@ fn write_link(contents: &[u8], filepath: &Path) -> Result<(), Error> {
         #[cfg(target_family = "windows")]
         use std::os::windows::fs;
         #[cfg(target_family = "unix")]
-        fs::symlink(target, filepath)?;
+        fs::symlink(target, filepath).with_path(filepath)?;
         #[cfg(target_family = "windows")]
-        fs::symlink_file(target, filepath)?;
+        fs::symlink_file(target, filepath).with_path(filepath)?;
     }
     Ok(())
 }

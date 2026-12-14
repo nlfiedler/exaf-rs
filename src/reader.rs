@@ -113,7 +113,7 @@ fn safe_create_dir(base: &Path, relative: &Path) -> Result<PathBuf, Error> {
                         return Err(Error::UnsafePath(current.to_string_lossy().into_owned()));
                     }
                 }
-                Err(_) => fs::create_dir(&current)?,
+                Err(_) => fs::create_dir(&current).with_path(&current)?,
             }
         }
     }
@@ -795,8 +795,9 @@ impl Reader {
                             let mut output = fs::OpenOptions::new()
                                 .create(true)
                                 .append(true)
-                                .open(&fpath)?;
-                            let file_len = fs::metadata(&fpath)?.len();
+                                .open(&fpath)
+                                .with_path(&fpath)?;
+                            let file_len = fs::metadata(&fpath).with_path(&fpath)?.len();
                             if file_len == 0 {
                                 // just created a new file, count it
                                 file_count += 1;
@@ -806,16 +807,18 @@ impl Reader {
                                 // ensure the file has the appropriate length for writing this
                                 // content chunk into the file, extending it if necessary
                                 if file_len < entry.itempos {
-                                    output.set_len(entry.itempos)?;
+                                    output.set_len(entry.itempos).with_path(&fpath)?;
                                 }
                                 // seek to the correct position within the file for this chunk
                                 if entry.itempos > 0 {
-                                    output.seek(SeekFrom::Start(entry.itempos))?;
+                                    output
+                                        .seek(SeekFrom::Start(entry.itempos))
+                                        .with_path(&fpath)?;
                                 }
                                 let mut cursor = std::io::Cursor::new(&buffer);
                                 cursor.seek(SeekFrom::Start(entry.contentpos))?;
                                 let mut chunk = cursor.take(entry.size);
-                                io::copy(&mut chunk, &mut output)?;
+                                io::copy(&mut chunk, &mut output).with_path(&fpath)?;
                             }
                         } else if entry.kind == Kind::Link {
                             // links are always captured in whole, never chunks
@@ -1248,7 +1251,7 @@ impl Iterator for Entries {
 /// ```
 ///
 pub fn from_file<P: AsRef<Path>>(infile: P) -> Result<Reader, Error> {
-    let mut input = File::open(infile)?;
+    let mut input = File::open(infile.as_ref()).with_path(infile.as_ref())?;
     let mut archive_start = [0; 6];
     input.read_exact(&mut archive_start)?;
     if archive_start[0..4] != *b"EXAF" {
